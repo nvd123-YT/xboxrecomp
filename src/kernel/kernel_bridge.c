@@ -737,6 +737,9 @@ static DWORD WINAPI bridge_thread_main(LPVOID param)
      * per-thread data. Sharing one made "which thread am I" a single answer
      * for every thread, which is how two of them ended up inside _lock() each
      * holding the lock the other wanted. */
+    fprintf(stderr, "  [THREAD] guest worker: host id %lu entry 0x%08X"
+                    " stack 0x%08X\n", (unsigned long)GetCurrentThreadId(),
+            (unsigned)fn, s->stack_top);
     g_is_spawned_thread = 1;
     g_esp = s->stack_top;
     g_thread_stack_top = s->stack_top;

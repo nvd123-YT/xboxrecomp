@@ -856,7 +856,7 @@ int nv2a_backend_decode_texture(const Nv2aTexture *tex, uint32_t *argb_out)
     s_gpu.texs[0].color  = tex->color;
     s_gpu.texs[0].addr_u = 3;
     s_gpu.texs[0].addr_v = 3;
-    s_gpu.texs[0].palette = 0;          /* ponytail: no palettised formats */
+    s_gpu.texs[0].palette = tex->palette;   /* P8 CLUT, guest address */
     s_gpu.texs[0].levels = 1;
     s_gpu.texs[0].filter = 0;
     s_gpu.texs[0].cube   = 0;
@@ -2321,6 +2321,7 @@ static void backend_flush(int textured)
         tex.color  = s_gpu.texs[0].color;
         tex.addr_u = s_gpu.texs[0].addr_u;
         tex.addr_v = s_gpu.texs[0].addr_v;
+        tex.palette = s_gpu.texs[0].palette;
         tex.levels = s_gpu.texs[0].pitch ? 1 : s_gpu.texs[0].levels;
         tex.filter = s_gpu.texs[0].filter;
         batch.texture = &tex;

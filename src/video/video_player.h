@@ -67,6 +67,14 @@ int  xbox_FramebufferDumpBmp(const char *path);
  * UTF-16 title (40 chars max); the stats come from each flip. */
 void xbox_FramebufferWindowSetTitle(const uint16_t *name, int max_chars);
 void xbox_FramebufferWindowFrameStats(uint32_t draws);
+/* A GPU back end's finished top-down RGBA8 frame; see nv2a_gl_backend.c.
+ * Its presence suppresses the guest-surface present, which assumes 640x480. */
+void xbox_FramebufferWindowPresentRGBA(const uint8_t *rgba,
+                                       uint32_t w, uint32_t h,
+                                       uint32_t logical_w, uint32_t logical_h);
+void xbox_FramebufferWindowSetRGBAOwner(int on);
+/* Blocks the executor's thread while the host pause menu is up. */
+void xbox_FramebufferWindowPauseGate(void);
 
 #if !defined(_WIN32)
 /* POSIX hosts: the framebuffer window needs the process main thread (AppKit

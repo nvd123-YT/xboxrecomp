@@ -10,6 +10,8 @@
 #include "kernel.h"
 /* RECOMP_TLS, and the guest stack pointer the contention report walks. */
 #include "xbox_memory_layout.h"
+#include "platform/host_time.h"   /* xbox_HostNowNs, for the stuck-lock watch */
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <stddef.h>
@@ -203,12 +205,162 @@ typedef struct {
     volatile uint32_t      owner_site;
     volatile unsigned long owner_tid;
     volatile long          depth;
+    /* Waiters, and when the oldest of them arrived. A wait that never ends
+     * leaves no report -- the contender is asleep in EnterCriticalSection --
+     * so a small host thread reads these and names the lock and its holder
+     * while the title is stuck. Nothing else reads them. */
+    volatile long          waiters;
+    volatile uint64_t      wait_since_ns;
+    /* The guest return addresses on the stack when the holder took the lock.
+     * The holder keeps running, so its registers are out of reach from the
+     * watcher; the stack it had at acquisition is not. */
+    uint32_t               acq_stack[12];
+    int                    acq_n;
+    uint32_t               acq_raw[16];
+    volatile uint32_t      ev_op[16];
+    volatile uint32_t      ev_tid[16];
+    volatile uint32_t      ev_site[16];
+    volatile uint32_t      ev_depth[16];
+    volatile int           ev_n;
+    volatile long          acquisitions;
+    volatile long          releases;
 } XBOX_CS_SLOT;
 
 static XBOX_CS_SLOT g_cs_table[XBOX_CS_TABLE_SIZE];
 
 /* The slot a shadow lock lives in, or NULL if it is not one of ours --
  * RECOMP_CS_MODE=single hands out a lock that belongs to no slot. */
+/* ── The stuck-lock watcher ──────────────────────────────────────────────
+ *
+ * RECOMP_CS_STUCK=<seconds> (default 3, 0 turns it off): when a guest thread
+ * has been blocked on the same shadow lock for that long, print the lock,
+ * the thread holding it, and where that thread took it. A title stuck in
+ * EnterCriticalSection otherwise says nothing: the lock, not the timeout,
+ * is what is missing from the picture. */
+static volatile int s_stuck_secs = -1;
+static INIT_ONCE     s_stuck_once = INIT_ONCE_STATIC_INIT;
+
+extern ptrdiff_t g_xbox_mem_offset;
+
+static int g_cs_single_mode = -1;   /* 0 shadow, 1 single, 2 guest-struct */
+static DWORD WINAPI cs_stuck_thread(LPVOID unused)
+{
+    uint32_t last_lock = 0;
+    unsigned long last_holder = 0;
+    uint64_t last_report_ns = 0;
+    int i;
+
+    (void)unused;
+    for (;;) {
+        uint64_t now;
+        Sleep(1000);
+        now = xbox_HostNowNs();
+        if (s_stuck_secs <= 0)
+            continue;
+        for (i = 0; i < XBOX_CS_TABLE_SIZE; i++) {
+            XBOX_CS_SLOT* slot = &g_cs_table[i];
+            uint32_t lock_va;
+            uint64_t waited_ms;
+            if (slot->waiters <= 0 || slot->depth <= 0 || !slot->key)
+                continue;
+            if (now - slot->wait_since_ns
+                    < (uint64_t)s_stuck_secs * 1000000000ull)
+                continue;
+            lock_va = (uint32_t)(slot->key - (uintptr_t)g_xbox_mem_offset);
+            waited_ms = (now - slot->wait_since_ns) / 1000000ull;
+            /* One line a second for the same deadlock, not one per scan. */
+            if (lock_va == last_lock && slot->owner_tid == last_holder
+                    && now - last_report_ns < 2000000000ull)
+                continue;
+            last_lock = lock_va;
+            last_holder = slot->owner_tid;
+            last_report_ns = now;
+            fprintf(stderr, "[CSSTUCK] lock 0x%08X held by thread %lu"
+                            " (site 0x%08X, depth %ld); %ld waiter(s),"
+                            " oldest %llu ms, acq %ld rel %ld\n",
+                    lock_va, slot->owner_tid, slot->owner_site,
+                    (long)slot->depth, (long)slot->waiters,
+                    (unsigned long long)waited_ms, (long)slot->acquisitions,
+                    (long)slot->releases);
+            if (getenv("RECOMP_CS_DUMP")) {
+                int r;
+                fprintf(stderr, "  [CSSTUCK] raw esp=0x%08X:", slot->key ? 0u : 0u);
+                for (r = 0; r < 16; r++)
+                    fprintf(stderr, " %08X", slot->acq_raw[r]);
+                fprintf(stderr, "\n");
+                uint32_t obj = lock_va - 0x10;
+                const uint32_t *m = (const uint32_t *)
+                    ((uintptr_t)g_xbox_mem_offset + obj);
+                uint32_t vt = m[0];
+                int k;
+                fprintf(stderr, "  [CSSTUCK] object 0x%08X:", obj);
+                for (k = 0; k < 12; k++)
+                    fprintf(stderr, " %08X", m[k]);
+                fprintf(stderr, "\n  [CSSTUCK] vtable 0x%08X:", vt);
+                if (vt >= 0x10000 && vt < 0x00300000) {
+                    const uint32_t *v = (const uint32_t *)
+                        ((uintptr_t)g_xbox_mem_offset + vt);
+                    for (k = 0; k < 0x58 / 4; k++)
+                        fprintf(stderr, " %08X", v[k]);
+                }
+                fprintf(stderr, "\n");
+                {
+                    uint32_t csva = (uint32_t)(slot->key - (uintptr_t)g_xbox_mem_offset);
+                    const uint32_t *c = (const uint32_t *)
+                        ((uintptr_t)g_xbox_mem_offset + csva);
+                    fprintf(stderr, "  [CSSTUCK] cs 0x%08X mode=%d:", csva,
+                            g_cs_single_mode);
+                    for (k = 0; k < 8; k++)
+                        fprintf(stderr, " %08X", c[k]);
+                    fprintf(stderr, "\n");
+                    {
+                        const uint32_t *g = (const uint32_t *)
+                            ((uintptr_t)g_xbox_mem_offset + 0x3564AC);
+                        uint32_t sv = g[0];
+                        fprintf(stderr, "  [CSSTUCK] singleton 0x3564AC=%08X", sv);
+                        if (sv >= 0x10000 && sv < 0x04000000) {
+                            const uint32_t *v = (const uint32_t *)
+                                ((uintptr_t)g_xbox_mem_offset + sv);
+                            fprintf(stderr, " vt=%08X [38]=%08X [4C]=%08X",
+                                    v[0], v[0x38/4], v[0x4C/4]);
+                        }
+                        fprintf(stderr, "\n");
+                    }
+                    fprintf(stderr, "  [CSSTUCK] events:");
+                    for (k = 0; k < 16 && k < slot->ev_n; k++) {
+                        int e = (slot->ev_n - 16 + k) & 15;
+                        if (slot->ev_n > 16) e = (slot->ev_n + k) & 15;
+                        fprintf(stderr, " %s/%lu@%08X d%d",
+                                slot->ev_op[e] ? "E" : "L",
+                                (unsigned long)slot->ev_tid[e],
+                                slot->ev_site[e], slot->ev_depth[e]);
+                    }
+                    fprintf(stderr, "\n");
+                }
+            }
+            if (slot->acq_n > 0) {
+                int k;
+                fprintf(stderr, "  [CSSTUCK] holder stack:");
+                for (k = 0; k < slot->acq_n; k++)
+                    fprintf(stderr, " %08X", slot->acq_stack[k]);
+                fprintf(stderr, "\n");
+            }
+            fflush(stderr);
+        }
+    }
+    return 0;
+}
+
+static BOOL CALLBACK cs_stuck_init(PINIT_ONCE o, PVOID p, PVOID* c)
+{
+    const char* e = getenv("RECOMP_CS_STUCK");
+    (void)o; (void)p; (void)c;
+    s_stuck_secs = e ? atoi(e) : 3;
+    if (s_stuck_secs > 0)
+        CreateThread(NULL, 0, cs_stuck_thread, NULL, 0, NULL);
+    return TRUE;
+}
+
 static XBOX_CS_SLOT* xbox_cs_slot_of(CRITICAL_SECTION* cs)
 {
     char* p = (char*)cs;
@@ -237,7 +389,6 @@ static int          g_cs_table_full;
  */
 static CRITICAL_SECTION g_cs_single;
 static INIT_ONCE g_cs_single_once = INIT_ONCE_STATIC_INIT;
-static int g_cs_single_mode = -1;   /* 0 shadow, 1 single, 2 guest-struct */
 
 /* ---- the guest-struct mode ---------------------------------------------
  *
@@ -575,6 +726,27 @@ static void xbox_cs_note_owner(CRITICAL_SECTION* cs)
         return;
     slot->owner_site = g_xbox_kernel_caller;
     slot->owner_tid  = GetCurrentThreadId();
+    InterlockedIncrement(&slot->acquisitions);
+    { int e = slot->ev_n & 15; slot->ev_op[e]=1; slot->ev_tid[e]=GetCurrentThreadId();
+      slot->ev_site[e]=g_xbox_kernel_caller; slot->ev_depth[e]=(uint32_t)slot->depth;
+      slot->ev_n++; }
+    if (slot->depth == 0) {
+        uint32_t sp = g_esp;
+        int i, n = 0, r;
+        for (r = 0; r < 16; r++)
+            slot->acq_raw[r] = *(const uint32_t *)((uintptr_t)(sp + r * 4)
+                                                   + g_xbox_mem_offset);
+        /* Only words that land in the code range; a stale value from an
+         * earlier call can look like a frame, but the chain is still the
+         * shortest path to the code that took the lock. */
+        for (i = 0; sp && i < 192 && n < 12; i++) {
+            uint32_t w = *(const uint32_t *)((uintptr_t)(sp + i * 4)
+                                             + g_xbox_mem_offset);
+            if (w >= g_xbox_code_lo && w < g_xbox_code_hi)
+                slot->acq_stack[n++] = w;
+        }
+        slot->acq_n = n;
+    }
     slot->depth++;
 }
 
@@ -583,6 +755,10 @@ static void xbox_cs_clear_owner(CRITICAL_SECTION* cs)
     XBOX_CS_SLOT* slot = xbox_cs_slot_of(cs);
     if (!slot)
         return;
+    InterlockedIncrement(&slot->releases);
+    { int e = slot->ev_n & 15; slot->ev_op[e]=0; slot->ev_tid[e]=GetCurrentThreadId();
+      slot->ev_site[e]=g_xbox_kernel_caller; slot->ev_depth[e]=(uint32_t)(slot->depth-1);
+      slot->ev_n++; }
     if (--slot->depth <= 0) {
         slot->depth = 0;
         slot->owner_tid = 0;
@@ -669,6 +845,14 @@ VOID __stdcall xbox_RtlEnterCriticalSection(PRTL_CRITICAL_SECTION CriticalSectio
         xbox_cs_note_owner(cs);
         return;
     }
+    {
+        XBOX_CS_SLOT* wait_slot = xbox_cs_slot_of(cs);
+        if (wait_slot) {
+            if (InterlockedIncrement(&wait_slot->waiters) == 1)
+                wait_slot->wait_since_ns = xbox_HostNowNs();
+            InitOnceExecuteOnce(&s_stuck_once, cs_stuck_init, NULL, NULL);
+        }
+    }
     if (InterlockedIncrement(&g_cs_contention_reports) <= 16) {
         fprintf(stderr, "  [CS] thread %lu waiting on guest lock 0x%08X"
                         " (held by thread %lu)\n",
@@ -702,6 +886,11 @@ VOID __stdcall xbox_RtlEnterCriticalSection(PRTL_CRITICAL_SECTION CriticalSectio
      * it (RECOMP_GUEST_LOCK), so tell the waiters the CPU is free now. */
     xbox_GuestCpuBlocked();
     EnterCriticalSection(cs);
+    {
+        XBOX_CS_SLOT* wait_slot = xbox_cs_slot_of(cs);
+        if (wait_slot)
+            InterlockedDecrement(&wait_slot->waiters);
+    }
     xbox_cs_note_owner(cs);
     if (g_cs_contention_reports <= 16) {
         fprintf(stderr, "  [CS] thread %lu acquired 0x%08X\n",

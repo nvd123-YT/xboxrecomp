@@ -1,0 +1,759 @@
+/**
+ * A real GPU render back end for the pushbuffer executor.
+ *
+ * The executor decodes the title's NV2A pushbuffer and, without a back end,
+ * rasterises every triangle on the CPU into guest memory. That is correct but
+ * costs tens of milliseconds a frame at 640x480, so a 60 Hz title runs at one
+ * or two. This back end hands the decoded work to OpenGL instead: the same
+ * surface, clears, triangles, textures and blend/depth state the CPU path
+ * consumes, drawn by the host GPU into an off-screen framebuffer, then read
+ * back once per flip for the window (and, when the title needs it, guest
+ * memory).
+ *
+ * macOS is the first host: CGL gives us a core-profile context on any thread,
+ * which matters because the executor runs on the NV2A poll thread rather than
+ * the AppKit main thread. The rendering itself is plain OpenGL 3.2 core, so
+ * the same source can grow EGL/WGL context creation for the other hosts.
+ *
+ * Registered by the title's boot sequence (xboxrecomp's POSIX entry point does
+ * this for this project); it is inert until then. RECOMP_GL_DISABLE=1 keeps
+ * the CPU rasteriser for A/B comparison.
+ */
+#if defined(__APPLE__) && !defined(RECOMP_NO_GL_BACKEND)
+
+#include <OpenGL/OpenGL.h>
+#include <OpenGL/gl3.h>
+
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "nv2a_backend.h"
+
+/* The window half lives in src/video/fb_present_sdl.c. A back end presents
+ * complete RGBA frames itself rather than leaving the window to guess at the
+ * guest surface's pitch and format -- the title renders 1280x480 here, and
+ * the window's 640x480 assumptions refused it. */
+extern void xbox_FramebufferWindowPresentRGBA(const uint8_t *rgba,
+                                              uint32_t w, uint32_t h,
+                                              uint32_t logical_w,
+                                              uint32_t logical_h);
+extern void xbox_FramebufferWindowSetRGBAOwner(int on);
+extern void xbox_FramebufferWindowPauseGate(void);
+
+/* ── Context and objects ─────────────────────────────────────────────── */
+
+static CGLContextObj s_ctx;
+static int   s_ready;
+static int   s_failed;
+
+static GLuint s_prog, s_vao, s_vbo;
+static GLuint s_fbo, s_fbo_tex, s_fbo_depth;
+static uint32_t s_fbo_w, s_fbo_h;
+
+static GLint s_u_size, s_u_z, s_u_tex, s_u_tex_size, s_u_use_tex,
+             s_u_alpha_test, s_u_alpha_ref;
+
+static uint8_t *s_readback;
+static size_t   s_readback_cap;
+static uint32_t s_frame_w, s_frame_h;
+static uint32_t s_frame_lw, s_frame_lh;   /* logical (title) size */
+static unsigned s_flip_no;
+static int      s_trace_frame = -2;
+static unsigned s_trace_draws;
+
+static uint32_t s_clear_depth_raw;      /* for glClearDepth on the next clear */
+static uint32_t s_last_aa_x = 1, s_last_aa_y = 1;
+static float    s_depth_min = 0.0f, s_depth_max = 1.0f;
+
+static const char *VS =
+"#version 150 core\n"
+"in vec3 aPos;\n"
+"in vec4 aColor;\n"
+"in vec2 aUV;\n"
+"uniform vec2 uSize;\n"
+"uniform vec2 uZ;\n"          /* scale, offset: d = aPos.z * scale + offset */
+"out vec4 vColor;\n"
+"out vec2 vUV;\n"
+"void main() {\n"
+"    vec2 ndc = vec2(aPos.x / uSize.x * 2.0 - 1.0,\n"
+"                    1.0 - aPos.y / uSize.y * 2.0);\n"
+"    float d = clamp(aPos.z * uZ.x + uZ.y, 0.0, 1.0);\n"
+"    gl_Position = vec4(ndc, d * 2.0 - 1.0, 1.0);\n"
+"    vColor = aColor.bgra;\n"   /* 0xAARRGGBB in memory is B,G,R,A bytes */
+"    vUV = aUV;\n"
+"}\n";
+
+static const char *FS =
+"#version 150 core\n"
+"in vec4 vColor;\n"
+"in vec2 vUV;\n"
+"uniform sampler2D uTex;\n"
+"uniform vec2 uTexSize;\n"
+"uniform int uUseTex;\n"
+"uniform int uAlphaTest;\n"
+"uniform float uAlphaRef;\n"
+"out vec4 oColor;\n"
+"void main() {\n"
+"    vec4 t = vec4(1.0);\n"
+"    if (uUseTex != 0)\n"
+"        t = texture(uTex, vUV / uTexSize);\n"
+"    vec4 c = vColor * t;\n"
+"    if (uAlphaTest != 0 && c.a < uAlphaRef)\n"
+"        discard;\n"
+"    oColor = c;\n"
+"}\n";
+
+static GLuint compile_shader(GLenum type, const char *src)
+{
+    GLuint sh = glCreateShader(type);
+    GLint ok = 0;
+    glShaderSource(sh, 1, &src, NULL);
+    glCompileShader(sh);
+    glGetShaderiv(sh, GL_COMPILE_STATUS, &ok);
+    if (!ok) {
+        char log[2048];
+        GLsizei n = 0;
+        glGetShaderInfoLog(sh, sizeof log, &n, log);
+        fprintf(stderr, "  [GL] shader compile failed: %.*s\n", (int)n, log);
+        glDeleteShader(sh);
+        return 0;
+    }
+    return sh;
+}
+
+static int init_context(void)
+{
+    CGLPixelFormatAttribute attribs[] = {
+        kCGLPFAOpenGLProfile, (CGLPixelFormatAttribute)kCGLOGLPVersion_3_2_Core,
+        kCGLPFAColorSize,     (CGLPixelFormatAttribute)24,
+        kCGLPFAAlphaSize,     (CGLPixelFormatAttribute)8,
+        kCGLPFADepthSize,     (CGLPixelFormatAttribute)24,
+        kCGLPFAStencilSize,   (CGLPixelFormatAttribute)8,
+        kCGLPFAAccelerated,
+        kCGLPFAClosestPolicy,
+        (CGLPixelFormatAttribute)0
+    };
+    CGLPixelFormatObj pf = NULL;
+    GLint npix = 0;
+    GLuint vs, fs;
+    CGLError e;
+
+    if (s_ready)
+        return 1;
+    if (s_failed)
+        return 0;
+
+    e = CGLChoosePixelFormat(attribs, &pf, &npix);
+    if (e != kCGLNoError || !pf) {
+        fprintf(stderr, "  [GL] no core-profile pixel format (%d)\n", (int)e);
+        s_failed = 1;
+        return 0;
+    }
+    e = CGLCreateContext(pf, NULL, &s_ctx);
+    CGLDestroyPixelFormat(pf);
+    if (e != kCGLNoError || !s_ctx) {
+        fprintf(stderr, "  [GL] context creation failed (%d)\n", (int)e);
+        s_failed = 1;
+        return 0;
+    }
+    CGLSetCurrentContext(s_ctx);
+
+    vs = compile_shader(GL_VERTEX_SHADER, VS);
+    fs = compile_shader(GL_FRAGMENT_SHADER, FS);
+    if (!vs || !fs) {
+        s_failed = 1;
+        return 0;
+    }
+    s_prog = glCreateProgram();
+    glAttachShader(s_prog, vs);
+    glAttachShader(s_prog, fs);
+    glBindAttribLocation(s_prog, 0, "aPos");
+    glBindAttribLocation(s_prog, 1, "aColor");
+    glBindAttribLocation(s_prog, 2, "aUV");
+    glLinkProgram(s_prog);
+    glDeleteShader(vs);
+    glDeleteShader(fs);
+    {
+        GLint ok = 0;
+        glGetProgramiv(s_prog, GL_LINK_STATUS, &ok);
+        if (!ok) {
+            char log[2048];
+            GLsizei n = 0;
+            glGetProgramInfoLog(s_prog, sizeof log, &n, log);
+            fprintf(stderr, "  [GL] program link failed: %.*s\n", (int)n, log);
+            s_failed = 1;
+            return 0;
+        }
+    }
+    s_u_size       = glGetUniformLocation(s_prog, "uSize");
+    s_u_z          = glGetUniformLocation(s_prog, "uZ");
+    s_u_tex        = glGetUniformLocation(s_prog, "uTex");
+    s_u_tex_size   = glGetUniformLocation(s_prog, "uTexSize");
+    s_u_use_tex    = glGetUniformLocation(s_prog, "uUseTex");
+    s_u_alpha_test = glGetUniformLocation(s_prog, "uAlphaTest");
+    s_u_alpha_ref  = glGetUniformLocation(s_prog, "uAlphaRef");
+
+    glGenVertexArrays(1, &s_vao);
+    glGenBuffers(1, &s_vbo);
+    glBindVertexArray(s_vao);
+    glBindBuffer(GL_ARRAY_BUFFER, s_vbo);
+    glEnableVertexAttribArray(0);
+    glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(Nv2aVertex),
+                          (const void *)offsetof(Nv2aVertex, x));
+    glEnableVertexAttribArray(1);
+    glVertexAttribPointer(1, 4, GL_UNSIGNED_BYTE, GL_TRUE, sizeof(Nv2aVertex),
+                          (const void *)offsetof(Nv2aVertex, diffuse));
+    glEnableVertexAttribArray(2);
+    glVertexAttribPointer(2, 2, GL_FLOAT, GL_FALSE, sizeof(Nv2aVertex),
+                          (const void *)offsetof(Nv2aVertex, u));
+    glBindVertexArray(0);
+
+    glDisable(GL_SCISSOR_TEST);
+    glDisable(GL_DITHER);
+
+    fprintf(stderr, "  [GL] %s on %s\n",
+            (const char *)glGetString(GL_VERSION),
+            (const char *)glGetString(GL_RENDERER));
+    s_ready = 1;
+    return 1;
+}
+
+/* (Re)create the surface-sized colour + depth buffers. */
+static int ensure_fbo(uint32_t w, uint32_t h)
+{
+    if (!w || !h)
+        return 0;
+    if (s_fbo && w == s_fbo_w && h == s_fbo_h)
+        return 1;
+    if (s_fbo) {
+        glDeleteFramebuffers(1, &s_fbo);
+        glDeleteTextures(1, &s_fbo_tex);
+        glDeleteRenderbuffers(1, &s_fbo_depth);
+        s_fbo = s_fbo_tex = s_fbo_depth = 0;
+    }
+    glGenTextures(1, &s_fbo_tex);
+    glBindTexture(GL_TEXTURE_2D, s_fbo_tex);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, (GLsizei)w, (GLsizei)h, 0,
+                 GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glGenRenderbuffers(1, &s_fbo_depth);
+    glBindRenderbuffer(GL_RENDERBUFFER, s_fbo_depth);
+    glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8,
+                          (GLsizei)w, (GLsizei)h);
+    glGenFramebuffers(1, &s_fbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, s_fbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
+                           GL_TEXTURE_2D, s_fbo_tex, 0);
+    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT,
+                              GL_RENDERBUFFER, s_fbo_depth);
+    if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+        fprintf(stderr, "  [GL] framebuffer incomplete\n");
+        s_failed = 1;
+        return 0;
+    }
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    s_fbo_w = w;
+    s_fbo_h = h;
+    s_clear_depth_raw = 0;
+    return 1;
+}
+
+/* ── Texture cache ───────────────────────────────────────────────────── */
+
+typedef struct {
+    uint32_t offset, color, width, height, pitch, levels, filter, palette;
+    GLuint   id;
+    uint32_t used;              /* frame counter for eviction */
+} GlTex;
+
+#define GL_TEX_MAX 256
+static GlTex  s_textures[GL_TEX_MAX];
+static int    s_texture_count;
+static uint32_t s_frame;
+
+/* Decoded texture bytes, reused across uploads (0xAARRGGBB -> RGBA8). */
+static uint8_t *s_tex_scratch;
+static size_t   s_tex_scratch_cap;
+
+static GLuint texture_for(const Nv2aTexture *t)
+{
+    int i, slot = -1;
+    uint32_t *argb;
+    size_t texels = (size_t)t->width * t->height, k;
+
+    for (i = 0; i < s_texture_count; i++) {
+        GlTex *e = &s_textures[i];
+        if (e->offset == t->offset && e->color == t->color
+         && e->width == t->width && e->height == t->height
+         && e->pitch == t->pitch && e->palette == t->palette) {
+            e->used = s_frame;
+            return e->id;
+        }
+    }
+
+    /* New texture: decode it the way the CPU sampler would. This is where a
+     * title's swizzled and block-compressed pages become ordinary pixels. */
+    if (!texels || texels > (size_t)4096 * 4096)
+        return 0;
+    if (s_tex_scratch_cap < texels * 4) {
+        uint8_t *n = (uint8_t *)realloc(s_tex_scratch, texels * 4);
+        if (!n)
+            return 0;
+        s_tex_scratch = n;
+        s_tex_scratch_cap = texels * 4;
+    }
+    argb = (uint32_t *)s_tex_scratch;   /* filled, then converted in place */
+    if (!nv2a_backend_decode_texture(t, argb))
+        return 0;
+    for (k = texels; k-- > 0; ) {
+        uint32_t v = argb[k];
+        s_tex_scratch[k * 4 + 0] = (uint8_t)(v >> 16);
+        s_tex_scratch[k * 4 + 1] = (uint8_t)(v >> 8);
+        s_tex_scratch[k * 4 + 2] = (uint8_t)(v);
+        s_tex_scratch[k * 4 + 3] = (uint8_t)(v >> 24);
+    }
+
+    /* Evict the least recently used, or make a new entry. */
+    if (s_texture_count < GL_TEX_MAX) {
+        slot = s_texture_count++;
+    } else {
+        uint32_t oldest = 0xFFFFFFFFu;
+        for (i = 0; i < GL_TEX_MAX; i++) {
+            if (s_textures[i].used < oldest) {
+                oldest = s_textures[i].used;
+                slot = i;
+            }
+        }
+        glDeleteTextures(1, &s_textures[slot].id);
+    }
+    {
+        GlTex *e = &s_textures[slot];
+        e->offset = t->offset; e->color = t->color;
+        e->width = t->width; e->height = t->height;
+        e->pitch = t->pitch; e->levels = t->levels; e->filter = t->filter;
+        e->palette = t->palette;
+        e->used = s_frame;
+        glGenTextures(1, &e->id);
+        glBindTexture(GL_TEXTURE_2D, e->id);
+        glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, (GLsizei)t->width,
+                     (GLsizei)t->height, 0, GL_RGBA, GL_UNSIGNED_BYTE,
+                     s_tex_scratch);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S,
+                        t->addr_u == 1 ? GL_REPEAT :
+                        t->addr_u == 2 ? GL_MIRRORED_REPEAT : GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T,
+                        t->addr_v == 1 ? GL_REPEAT :
+                        t->addr_v == 2 ? GL_MIRRORED_REPEAT : GL_CLAMP_TO_EDGE);
+        {
+            uint32_t minf = (t->filter >> 16) & 0xFF;
+            GLint f = (minf == 0x2601) ? GL_LINEAR : GL_NEAREST;
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, f);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, f);
+        }
+        return e->id;
+    }
+}
+
+/* ── Back end callbacks ──────────────────────────────────────────────── */
+
+static void gl_clear(const Nv2aSurface *s, const Nv2aRenderState *rs,
+                     uint32_t flags, uint32_t argb, uint32_t zstencil)
+{
+    GLbitfield bits = 0;
+
+    if (!init_context() || !ensure_fbo(s->width, s->height))
+        return;
+    glBindFramebuffer(GL_FRAMEBUFFER, s_fbo);
+    glViewport(0, 0, (GLsizei)s->width, (GLsizei)s->height);
+    glDisable(GL_SCISSOR_TEST);
+
+    s_depth_min = rs->depth_min;
+    s_depth_max = rs->depth_max;
+    if (!(s_depth_max > s_depth_min && s_depth_max <= 1.5f)) {
+        s_depth_min = 0.0f;
+        s_depth_max = 1.0f;
+    }
+
+    if (flags & 0xF0) {
+        glClearColor(((argb >> 16) & 0xFF) / 255.0f,
+                     ((argb >> 8) & 0xFF) / 255.0f,
+                     (argb & 0xFF) / 255.0f,
+                     ((argb >> 24) & 0xFF) / 255.0f);
+        bits |= GL_COLOR_BUFFER_BIT;
+    }
+    if (flags & 0x1) {
+        uint32_t z = (zstencil >> 8) & 0xFFFFFF;
+        double d = (double)z / 16777215.0;
+        glClearDepth(s_depth_min + (s_depth_max - s_depth_min) * d);
+        glDepthMask(GL_TRUE);
+        bits |= GL_DEPTH_BUFFER_BIT;
+    }
+    if (flags & 0x2) {
+        glClearStencil((GLint)(zstencil & 0xFF));
+        glStencilMask(0xFF);
+        bits |= GL_STENCIL_BUFFER_BIT;
+    }
+    if (bits)
+        glClear(bits);
+
+    /* Do not let a clear leave the pipeline in a masked state for the next
+     * batch; draw() sets everything it depends on anyway. */
+    glDepthMask(GL_TRUE);
+    s_clear_depth_raw = 0;
+}
+
+static GLenum blend_factor(uint32_t f)
+{
+    /* NV2A keeps D3D8's blend factors in the OpenGL enumerant space; the
+     * values pass through except for the few D3D-only ones. */
+    switch (f) {
+    case 0x0000: return GL_ZERO;
+    case 0x0001: return GL_ONE;
+    case 0x0300: return GL_SRC_COLOR;
+    case 0x0301: return GL_ONE_MINUS_SRC_COLOR;
+    case 0x0302: return GL_SRC_ALPHA;
+    case 0x0303: return GL_ONE_MINUS_SRC_ALPHA;
+    case 0x0304: return GL_DST_ALPHA;
+    case 0x0305: return GL_ONE_MINUS_DST_ALPHA;
+    case 0x0306: return GL_DST_COLOR;
+    case 0x0307: return GL_ONE_MINUS_DST_COLOR;
+    case 0x0308: return GL_SRC_ALPHA_SATURATE;
+    case 0x8001: return GL_CONSTANT_COLOR;
+    case 0x8002: return GL_ONE_MINUS_CONSTANT_COLOR;
+    case 0x8003: return GL_CONSTANT_ALPHA;
+    case 0x8004: return GL_ONE_MINUS_CONSTANT_ALPHA;
+    default:     return GL_ONE;
+    }
+}
+
+static GLenum compare_func(uint32_t f)
+{
+    switch (f) {
+    case 0x0200: return GL_NEVER;
+    case 0x0201: return GL_LESS;
+    case 0x0202: return GL_EQUAL;
+    case 0x0203: return GL_LEQUAL;
+    case 0x0204: return GL_GREATER;
+    case 0x0205: return GL_NOTEQUAL;
+    case 0x0206: return GL_GEQUAL;
+    case 0x0207: return GL_ALWAYS;
+    default:     return GL_ALWAYS;
+    }
+}
+
+static GLenum stencil_op(uint32_t o)
+{
+    switch (o) {
+    case 0x0000: return GL_ZERO;
+    case 0x1E00: return GL_KEEP;
+    case 0x1E01: return GL_REPLACE;
+    case 0x1E02: return GL_INCR;
+    case 0x1E03: return GL_DECR;
+    case 0x150A: return GL_INVERT;
+    case 0x8507: return GL_INCR_WRAP;
+    case 0x8508: return GL_DECR_WRAP;
+    default:     return GL_KEEP;
+    }
+}
+
+static void gl_draw(const Nv2aSurface *s, const Nv2aBatch *b)
+{
+    const Nv2aRenderState *r = b->state;
+    float zscale, zoff, zmax = 0.0f;
+    uint32_t i;
+
+    if (!init_context() || !ensure_fbo(s->width, s->height))
+        return;
+    if (b->count < 3 || !b->vertices)
+        return;
+    s_last_aa_x = s->aa_sx ? s->aa_sx : 1;
+    s_last_aa_y = s->aa_sy ? s->aa_sy : 1;
+
+    glBindFramebuffer(GL_FRAMEBUFFER, s_fbo);
+    glViewport(0, 0, (GLsizei)s->width, (GLsizei)s->height);
+
+    /* RECOMP_GL_TRACE=<frame>: the draws of one frame, with bounds and the
+     * state that decides whether they can be seen. A white bar where glyphs
+     * belong is answered here: an unsampled texture, a blend that is off, or
+     * UVs that never left a texel. */
+    if (s_trace_frame == -2) {
+        const char *t = getenv("RECOMP_GL_TRACE");
+        s_trace_frame = t ? atoi(t) : -1;
+    }
+    if (s_trace_frame >= 0 && (int)s_flip_no == s_trace_frame
+            && s_trace_draws < 400) {
+        float lo_x = b->vertices[0].x, hi_x = lo_x;
+        float lo_y = b->vertices[0].y, hi_y = lo_y;
+        for (i = 1; i < b->count; i++) {
+            float x = b->vertices[i].x, y = b->vertices[i].y;
+            if (x < lo_x) lo_x = x; if (x > hi_x) hi_x = x;
+            if (y < lo_y) lo_y = y; if (y > hi_y) hi_y = y;
+        }
+        fprintf(stderr, "[GLTRACE] #%u n=%u xy=(%.0f,%.0f)-(%.0f,%.0f)"
+                " tex=%s %08X %ux%u fmt=%02X uv0=%.1f,%.1f blend=%u %X/%X"
+                " atest=%u/%u ztest=%u mask=%08X count=%u\n",
+                s_trace_draws, b->count, lo_x, lo_y, hi_x, hi_y,
+                b->texture ? "on" : "off",
+                b->texture ? b->texture->offset : 0,
+                b->texture ? b->texture->width : 0,
+                b->texture ? b->texture->height : 0,
+                b->texture ? b->texture->color : 0,
+                b->texture ? b->vertices[0].u : 0.0f,
+                b->texture ? b->vertices[0].v : 0.0f,
+                r->blend_enable, r->blend_src, r->blend_dst,
+                r->alpha_test_enable, r->alpha_ref,
+                r->depth_test_enable, r->color_mask, b->count);
+        s_trace_draws++;
+    }
+
+    /* Depth values arrive either already in [0,1] (vertex shaders have
+     * divided by w) or as Xbox's 24-bit fixed point. One batch never mixes
+     * the two, so the largest z says which. */
+    for (i = 0; i < b->count; i++)
+        if (b->vertices[i].z > zmax)
+            zmax = b->vertices[i].z;
+    s_depth_min = r->depth_min;
+    s_depth_max = r->depth_max;
+    if (!(s_depth_max > s_depth_min && s_depth_max <= 1.5f)) {
+        s_depth_min = 0.0f;
+        s_depth_max = 1.0f;
+    }
+    if (zmax > 2.0f) {
+        zscale = (s_depth_max - s_depth_min) / 16777215.0f;
+        zoff = s_depth_min;
+    } else {
+        zscale = s_depth_max - s_depth_min;
+        zoff = s_depth_min;
+    }
+
+    glUseProgram(s_prog);
+    glUniform2f(s_u_size, (float)s->width, (float)s->height);
+    glUniform2f(s_u_z, zscale, zoff);
+
+    /* Blend. NV2A's factors are GL enumerants, and so are the equations. */
+    if (r->blend_enable) {
+        glEnable(GL_BLEND);
+        glBlendFunc(blend_factor(r->blend_src), blend_factor(r->blend_dst));
+        switch (r->blend_eq) {
+        case 0x8006: glBlendEquation(GL_FUNC_ADD); break;
+        case 0x8007: glBlendEquation(GL_FUNC_SUBTRACT); break;
+        case 0x8008: glBlendEquation(GL_FUNC_REVERSE_SUBTRACT); break;
+        case 0x8009: glBlendEquation(GL_MIN); break;
+        case 0x800A: glBlendEquation(GL_MAX); break;
+        default:     glBlendEquation(GL_FUNC_ADD); break;
+        }
+    } else {
+        glDisable(GL_BLEND);
+    }
+
+    /* Alpha test, moved into the fragment shader: core profile has none. */
+    glUniform1i(s_u_alpha_test, r->alpha_test_enable ? 1 : 0);
+    glUniform1f(s_u_alpha_ref, (float)(r->alpha_ref & 0xFF) / 255.0f);
+
+    /* Depth. */
+    if (r->depth_test_enable) {
+        glEnable(GL_DEPTH_TEST);
+        glDepthFunc(compare_func(r->depth_func));
+    } else {
+        glDisable(GL_DEPTH_TEST);
+    }
+    glDepthMask(r->depth_write ? GL_TRUE : GL_FALSE);
+
+    /* Stencil. A title that marks pixels in one pass and confines the next
+     * to them depends on this surviving between draws. */
+    if (r->stencil_enable) {
+        glEnable(GL_STENCIL_TEST);
+        glStencilFunc(compare_func(r->stencil_func),
+                      (GLint)(r->stencil_ref & 0xFF),
+                      (GLuint)(r->stencil_func_mask & 0xFF));
+        glStencilMask((GLuint)(r->stencil_write_mask & 0xFF));
+        glStencilOp(stencil_op(r->stencil_fail),
+                    stencil_op(r->stencil_zfail),
+                    stencil_op(r->stencil_zpass));
+    } else {
+        glDisable(GL_STENCIL_TEST);
+    }
+
+    /* Colour write mask: A 0x01000000, R 0x00010000, G 0x100, B 0x1. */
+    glColorMask((r->color_mask & 0x00010000) ? GL_TRUE : GL_FALSE,
+                (r->color_mask & 0x00000100) ? GL_TRUE : GL_FALSE,
+                (r->color_mask & 0x00000001) ? GL_TRUE : GL_FALSE,
+                (r->color_mask & 0x01000000) ? GL_TRUE : GL_FALSE);
+
+    /* Culling. The vertex shader y-flips into GL's coordinate system, which
+     * reverses the winding, so GL's front face is the opposite of the
+     * title's. */
+    if (r->cull_enable) {
+        glEnable(GL_CULL_FACE);
+        glCullFace(r->cull_face == 0x0404 ? GL_FRONT :
+                   r->cull_face == 0x0405 ? GL_BACK : GL_FRONT_AND_BACK);
+        glFrontFace(r->front_face == 0x0900 ? GL_CCW : GL_CW);
+    } else {
+        glDisable(GL_CULL_FACE);
+    }
+
+    /* Texture stage 0. */
+    if (b->texture) {
+        GLuint id = texture_for(b->texture);
+        if (id) {
+            glActiveTexture(GL_TEXTURE0);
+            glBindTexture(GL_TEXTURE_2D, id);
+            glUniform1i(s_u_tex, 0);
+            glUniform2f(s_u_tex_size, (float)b->texture->width,
+                        (float)b->texture->height);
+            glUniform1i(s_u_use_tex, 1);
+        } else {
+            glUniform1i(s_u_use_tex, 0);
+        }
+    } else {
+        glUniform1i(s_u_use_tex, 0);
+    }
+
+    glBindVertexArray(s_vao);
+    glBindBuffer(GL_ARRAY_BUFFER, s_vbo);
+    glBufferData(GL_ARRAY_BUFFER,
+                 (GLsizeiptr)b->count * (GLsizeiptr)sizeof(Nv2aVertex),
+                 b->vertices, GL_STREAM_DRAW);
+    glDrawArrays(GL_TRIANGLES, 0, (GLsizei)b->count);
+    glBindVertexArray(0);
+}
+
+static void gl_flip(void)
+{
+    uint32_t w, h, y;
+    size_t need;
+
+    if (!s_ready || !s_fbo)
+        return;
+    w = s_fbo_w;
+    h = s_fbo_h;
+    need = (size_t)w * h * 4;
+    if (!w || !h)
+        return;
+    if (s_readback_cap < need) {
+        uint8_t *n = (uint8_t *)realloc(s_readback, need);
+        if (!n)
+            return;
+        s_readback = n;
+        s_readback_cap = need;
+    }
+
+    glBindFramebuffer(GL_FRAMEBUFFER, s_fbo);
+    glPixelStorei(GL_PACK_ALIGNMENT, 1);
+    glReadPixels(0, 0, (GLsizei)w, (GLsizei)h, GL_RGBA, GL_UNSIGNED_BYTE,
+                 s_readback);
+
+    /* GL's origin is bottom-left, the window's top-left: turn the rows
+     * around once, here, rather than making every consumer remember. */
+    for (y = 0; y < h / 2; y++) {
+        uint8_t *a = s_readback + (size_t)y * w * 4;
+        uint8_t *c = s_readback + (size_t)(h - 1 - y) * w * 4;
+        size_t k;
+        for (k = 0; k < (size_t)w * 4; k++) {
+            uint8_t t = a[k];
+            a[k] = c[k];
+            c[k] = t;
+        }
+    }
+    s_frame_w = w;
+    s_frame_h = h;
+    /* Logical size: the clip rectangle divided by the anti-aliasing factor.
+     * A 1280x480 AA surface is a 640x480 image; showing it as 1280x480 made
+     * every frame look half size (and squeezed) in a 2x window. */
+    {
+        uint32_t ax = s_last_aa_x ? s_last_aa_x : 1;
+        uint32_t ay = s_last_aa_y ? s_last_aa_y : 1;
+        s_frame_lw = w / ax;
+        s_frame_lh = h / ay;
+        if (!s_frame_lw) s_frame_lw = w;
+        if (!s_frame_lh) s_frame_lh = h;
+    }
+
+    /* RECOMP_GL_DUMP=<prefix>: write a frame out as a BMP, for looking at a
+     * run on a machine you are not sitting at. RECOMP_GL_DUMP_EVERY=n picks
+     * the interval (default 60 flips) and RECOMP_GL_DUMP_MAX caps the files
+     * (default 8) so a long run does not fill a directory. */
+    {
+        static const char *prefix = (const char *)-1;
+        static unsigned every, seq, max;
+        static uint64_t flips;
+        if (prefix == (const char *)-1) {
+            prefix = getenv("RECOMP_GL_DUMP");
+            every = getenv("RECOMP_GL_DUMP_EVERY")
+                  ? (unsigned)atoi(getenv("RECOMP_GL_DUMP_EVERY")) : 60;
+            max = getenv("RECOMP_GL_DUMP_MAX")
+                ? (unsigned)atoi(getenv("RECOMP_GL_DUMP_MAX")) : 8;
+        }
+        if (prefix && *prefix && every && max && ++flips % every == 0
+                && seq < max) {
+            char path[512];
+            uint32_t row_bytes = w * 3, pad = (4 - (row_bytes & 3)) & 3;
+            uint32_t filesz = 54 + (row_bytes + pad) * h;
+            uint8_t hdr[54];
+            FILE *f;
+            snprintf(path, sizeof path, "%s%05u.bmp", prefix, seq++);
+            f = fopen(path, "wb");
+            if (f) {
+                memset(hdr, 0, sizeof hdr);
+                hdr[0] = 'B'; hdr[1] = 'M';
+                memcpy(hdr + 2, &filesz, 4); hdr[10] = 54; hdr[14] = 40;
+                memcpy(hdr + 18, &w, 4); memcpy(hdr + 22, &h, 4);
+                hdr[26] = 1; hdr[28] = 24;
+                fwrite(hdr, 1, sizeof hdr, f);
+                for (y = h; y-- > 0; ) {
+                    const uint8_t *row = s_readback + (size_t)y * w * 4;
+                    uint32_t x;
+                    for (x = 0; x < w; x++) {
+                        uint8_t bgr[3] = { row[x*4+2], row[x*4+1], row[x*4] };
+                        fwrite(bgr, 1, 3, f);
+                    }
+                    if (pad) { static const uint8_t z[3]; fwrite(z, 1, pad, f); }
+                }
+                fclose(f);
+            }
+        }
+    }
+
+    xbox_FramebufferWindowPresentRGBA(s_readback, w, h,
+                                      s_frame_lw, s_frame_lh);
+    s_flip_no++;
+    s_trace_draws = 0;
+
+    /* The menu's pause: this is the guest's own thread, so waiting here stops
+     * the title at a frame boundary instead of letting it animate on behind
+     * the overlay. */
+    xbox_FramebufferWindowPauseGate();
+}
+
+static const Nv2aBackend GL_BACKEND = {
+    gl_clear,
+    gl_draw,
+    gl_flip
+};
+
+int xbox_Nv2aGlBackendInit(void)
+{
+    const char *off = getenv("RECOMP_GL_DISABLE");
+    const char *want = getenv("RECOMP_GL_BACKEND");
+
+    if (off && *off && *off != '0')
+        return 0;
+    if (want && *want == '0')
+        return 0;
+
+    xbox_FramebufferWindowSetRGBAOwner(1);
+    nv2a_backend_register(&GL_BACKEND);
+    fprintf(stderr, "  [GL] render back end registered (OpenGL core profile)\n");
+    return 1;
+}
+
+#else /* not a host with a GL back end */
+
+int xbox_Nv2aGlBackendInit(void) { return 0; }
+
+#endif

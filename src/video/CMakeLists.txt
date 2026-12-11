@@ -26,4 +26,13 @@ else()
     find_package(SDL2 REQUIRED)
     target_sources(xbox_video PRIVATE fb_present_sdl.c)
     target_link_libraries(xbox_video PUBLIC SDL2::SDL2)
+    if(APPLE)
+        # A real GPU render back end for the pushbuffer executor: CGL context,
+        # OpenGL 3.2 core, frames read back once per flip. See
+        # nv2a_gl_backend.c.
+        target_sources(xbox_video PRIVATE nv2a_gl_backend.c)
+        target_include_directories(xbox_video PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/../kernel)
+        target_link_libraries(xbox_video PUBLIC "-framework OpenGL")
+    endif()
 endif()

@@ -1924,6 +1924,30 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
         *(volatile uint32_t *)((uintptr_t)(XBOX_KERNEL_DATA_BASE + KDATA_TICK_COUNT)
                                + g_memory_offset) = GetTickCount();
 
+        /* RECOMP_ACKDBG=1: name the aperture the title polls and the value
+         * it polls there. A spin that survives this thread's clear means the
+         * title is not reading the registers this thread owns. */
+        {
+            static int dbg = -1;
+            static unsigned long n;
+            if (dbg < 0)
+                dbg = getenv("RECOMP_ACKDBG") ? 1 : 0;
+            if (dbg && (n++ % 500) == 0) {
+                uint32_t dev = *(uint32_t *)((uintptr_t)g_memory_offset
+                                             + 0x00232C68u);
+                uint32_t base = 0;
+                if (dev)
+                    base = *(uint32_t *)((uintptr_t)g_memory_offset
+                                         + dev + 0x1808u);
+                fprintf(stderr, "  [ACKDBG] regs=%p dev=0x%08X base=0x%08X"
+                        " r100410=0x%08X want_base=0x%08X\n",
+                        (void *)regs, dev, base,
+                        *(volatile uint32_t *)((char *)regs + NV2A_ACK_PFB_FLUSH),
+                        (uint32_t)((uintptr_t)regs - (uintptr_t)g_memory_offset));
+                fflush(stderr);
+            }
+        }
+
         Sleep(0);  /* yield; the waiter is spinning on another core */
     }
     return 0;
