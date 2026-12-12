@@ -2100,6 +2100,26 @@ static int lit_color(uint32_t index, float out[4])
     out[3] = (have_vc && ((colmat >> 4) & 3) == 1) ? vc[3] : reg_f(0x03B4);
     for (i = 0; i < 4; i++)
         out[i] = out[i] < 0.0f ? 0.0f : out[i] > 1.0f ? 1.0f : out[i];
+    {
+        static int lit_left = -1;
+        if (lit_left < 0)
+            lit_left = getenv("RECOMP_FFP_TRACE") ? 8 : 0;
+        if (lit_left > 0 && out[0] + out[1] + out[2] < 0.03f) {
+            lit_left--;
+            fprintf(stderr, "  [FFP-LIT] mask=0x%08X colmat=0x%08X "
+                    "amb=(%g %g %g) n=(%g %g %g) e=(%g %g %g) -> (%g %g %g %g)\n",
+                    mask, colmat, reg_f(0x0A10), reg_f(0x0A14), reg_f(0x0A18),
+                    n[0], n[1], n[2], e[0], e[1], e[2],
+                    out[0], out[1], out[2], out[3]);
+            fprintf(stderr, "  [FFP-LIT] enl=%08X amb0=(%g %g %g) dif0=(%g %g %g) dir0=(%g %g %g) pos0=(%g %g %g) amb1=(%g %g %g)\n",
+                    s_reg[0x0314 / 4],
+                    reg_f(0x1000), reg_f(0x1004), reg_f(0x1008),
+                    reg_f(0x100C), reg_f(0x1010), reg_f(0x1014),
+                    reg_f(0x1034), reg_f(0x1038), reg_f(0x103C),
+                    reg_f(0x105C), reg_f(0x1060), reg_f(0x1064),
+                    reg_f(0x1080), reg_f(0x1084), reg_f(0x1088));
+        }
+    }
     return 1;
 }
 
@@ -3687,14 +3707,50 @@ static void raster_batch_program(void)
         s_gpu.verts_program += n;
     } else {
         static int ftrace = -1;
+        static unsigned ftrace_from;
 
         s_gpu.batches_ffp++;
         /* RECOMP_FFP_TRACE: the matrix and the first vertices of the first few
          * fixed-function batches, raw and transformed -- the one view that
          * tells a wrong matrix layout from wrong vertex data. */
-        if (ftrace < 0)
+        if (ftrace < 0) {
+            static unsigned trace_from;
+            const char *tn;
             ftrace = getenv("RECOMP_FFP_TRACE") != NULL;
-        if (ftrace && s_gpu.batches_ffp <= 4) {
+            tn = getenv("RECOMP_FFP_TRACE_N");
+            trace_from = tn ? (unsigned)strtoul(tn, NULL, 0) : 0;
+            ftrace_from = trace_from;
+            ftrace = ftrace || tn != NULL;
+        }
+        {
+            /* RECOMP_FFP_TRACE_BIG=1: also trace the first few batches
+             * whose transformed vertices land wildly off-screen (the
+             * black-scene signature), wherever they occur. */
+            static int bigtrace = -1;
+            static int bigleft;
+            int big = 0;
+            unsigned bi;
+            if (bigtrace < 0) {
+                bigtrace = getenv("RECOMP_FFP_TRACE_BIG") != NULL;
+                bigleft = bigtrace ? 4 : 0;
+            }
+            if (bigleft > 0) {
+                for (bi = 0; bi < n && bi < 32; bi++) {
+                    float px = s_xf[bi].pos[0], py = s_xf[bi].pos[1];
+                    if (px > 10000.0f || px < -10000.0f
+                            || py > 10000.0f || py < -10000.0f) {
+                        big = 1;
+                        break;
+                    }
+                }
+            }
+            if (big)
+                bigleft--;
+            if (!((ftrace && s_gpu.batches_ffp > ftrace_from
+                    && s_gpu.batches_ffp <= ftrace_from + 4) || big))
+                goto no_ffp_trace;
+        }
+        {
             const float *m = s_gpu.composite;
             float in[4];
 
@@ -3715,6 +3771,7 @@ static void raster_batch_program(void)
                         s_xf[i].pos[3]);
             }
         }
+    no_ffp_trace:;
     }
     if (s_gpu.blend_enable) {
         uint32_t pair = s_gpu.blend_sfactor << 16 | (s_gpu.blend_dfactor & 0xFFFF);
@@ -3734,7 +3791,7 @@ static void raster_batch_program(void)
         }
         /* Spread out: one every 20000 program batches, so a run that spends
          * its first half in menus still traces the 3D scene. */
-        if (left > 0 && n >= 3 && s_gpu.batches_program % 20000 == 0) {
+        if (left > 0 && n >= 3 && s_gpu.batches_program % 2000 == 0) {
             float in[4];
             left--;
             fprintf(stderr, "[VTRACE] prim %u n %u idx %u %u %u\n", s_gpu.prim,
@@ -3749,8 +3806,8 @@ static void raster_batch_program(void)
                         at->size, at->stride, in[0], in[1], in[2], in[3]);
             }
             {
-                static const uint32_t cs[] = {58, 59, 96, 97, 112, 113, 114, 115};
-                for (i = 0; i < 8; i++) {
+                static const uint32_t cs[] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 58, 59, 96, 97, 112, 113, 114, 115};
+                for (i = 0; i < 24; i++) {
                     const float *c = nv2a_vsh_constant(cs[i]);
                     fprintf(stderr, "[VTRACE]   c[%u] %g %g %g %g%c", cs[i],
                             c[0], c[1], c[2], c[3], 10);
