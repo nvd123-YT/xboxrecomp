@@ -20,6 +20,7 @@
 #include "input_map.h"
 #include <stdlib.h>
 #include <string.h>
+#include <stdio.h>
 
 /* Reading this needs no lock. Each entry is written only by the window's
  * thread and read only by the game's poll, one byte at a time, and a press
@@ -161,6 +162,55 @@ static int row_control(const xbox_key_row *r)
     return -1;
 }
 
+/* RECOMP_KEYMAP_FILE=<path>: remappable keyboard controls. One
+ * CONTROL=key1,key2 line per control (names from
+ * xbox_InputMap_ControlName, keys from xbox_InputMap_KeyFromName's
+ * spellings: letters, F1..F12, Numpad0.., or the key table's names).
+ * A control listed replaces its default binding entirely; "none"
+ * unbinds it. Loaded once, on first use. */
+static void keyboard_bindings_apply_file(InputBindings *b)
+{
+    static int loaded = -1;
+    const char *path;
+    FILE *f;
+    char line[256];
+
+    if (loaded >= 0)
+        return;
+    loaded = 1;
+    path = getenv("RECOMP_KEYMAP_FILE");
+    if (!path || !*path)
+        return;
+    f = fopen(path, "r");
+    if (!f) {
+        fprintf(stderr, "  [INPUT] keymap file %s not found; using defaults\n", path);
+        return;
+    }
+    while (fgets(line, sizeof line, f)) {
+        char *eq = strchr(line, '=');
+        char *nl;
+        int c;
+        if (!eq || line[0] == '#' || line[0] == '\n')
+            continue;
+        *eq = 0;
+        nl = strchr(eq + 1, '\n');
+        if (nl) *nl = 0;
+        /* Trim spaces around the control name. */
+        {
+            char *t = eq - 1;
+            while (t >= line && (*t == ' ' || *t == '\t')) *t-- = 0;
+        }
+        c = xbox_InputMap_ControlFromName(line);
+        if (c < 0) {
+            fprintf(stderr, "  [INPUT] keymap: unknown control '%s'\n", line);
+            continue;
+        }
+        xbox_InputMap_BindingsParse(b, c, eq + 1);
+    }
+    fclose(f);
+    fprintf(stderr, "  [INPUT] keymap loaded from %s\n", path);
+}
+
 void xbox_InputKeyboardBindings(InputBindings *b)
 {
     memset(b, 0, sizeof *b);
@@ -173,6 +223,7 @@ void xbox_InputKeyboardBindings(InputBindings *b)
             if (c >= 0 && r->vk[k] && b->count[c] < INPUT_BINDINGS_PER_CONTROL)
                 b->key[c][b->count[c]++] = r->vk[k];
     }
+    keyboard_bindings_apply_file(b);
 }
 
 void xbox_InputKeyboardState(XBOX_INPUT_STATE *out)

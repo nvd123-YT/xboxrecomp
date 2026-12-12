@@ -176,6 +176,8 @@ DWORD xbox_InputGetCapabilities(DWORD dwPort, DWORD dwFlags, XBOX_INPUT_CAPABILI
 /* ======================================================================== */
 
 #include <SDL.h>
+#include "input_map.h"
+#include <stdio.h>
 
 static SDL_GameController *g_pads[XBOX_MAX_CONTROLLERS];
 static BOOL  g_controller_connected[XBOX_MAX_CONTROLLERS];
@@ -290,6 +292,118 @@ void xbox_InputInit(void)
     SDL_UnlockJoysticks();
 }
 
+/* RECOMP_PADMAP_FILE=<path>: remappable controller controls. Lines:
+ *   CONTROL=source        (16 pad controls, source names as in
+ *                          xbox_InputMap_SourceName: south, east, ...,
+ *                          left_trigger, dpad_up, ...)
+ *   left_stick=left|right|none, right_stick=...
+ *   deadzone_left=N, deadzone_right=N, trigger_threshold=N,
+ *   button_threshold=N   (percent)
+ * Unlisted controls keep the identity defaults. Loaded once. */
+static const InputPadMap *padmap_load(void)
+{
+    static InputPadMap map;
+    static int loaded = -1;
+    const char *path;
+    FILE *f;
+    char line[256];
+
+    if (loaded >= 0)
+        return &map;
+    loaded = 1;
+    xbox_InputMap_PadMapDefaults(&map);
+    path = getenv("RECOMP_PADMAP_FILE");
+    if (!path || !*path)
+        return &map;
+    f = fopen(path, "r");
+    if (!f) {
+        fprintf(stderr, "  [INPUT] padmap file %s not found; using defaults\n", path);
+        return &map;
+    }
+    while (fgets(line, sizeof line, f)) {
+        char *eq = strchr(line, '=');
+        char *nl;
+        int c, src;
+        if (!eq || line[0] == '#' || line[0] == '\n')
+            continue;
+        *eq = 0;
+        nl = strchr(eq + 1, '\n');
+        if (nl) *nl = 0;
+        {
+            char *t = eq - 1;
+            while (t >= line && (*t == ' ' || *t == '\t')) *t-- = 0;
+        }
+        c = xbox_InputMap_ControlFromName(line);
+        if (c >= 0 && c < INPUT_PAD_CONTROL_COUNT) {
+            src = xbox_InputMap_SourceFromName(eq + 1);
+            if (src < 0)
+                fprintf(stderr, "  [INPUT] padmap: unknown source '%s' for %s\n", eq + 1, line);
+            else
+                map.source[c] = (uint8_t)src;
+        } else if (!strcmp(line, "left_stick") || !strcmp(line, "right_stick")) {
+            int v = !strcmp(eq + 1, "left") ? INPUT_STICK_LEFT
+                  : !strcmp(eq + 1, "right") ? INPUT_STICK_RIGHT
+                  : !strcmp(eq + 1, "none") ? INPUT_STICK_NONE : -1;
+            if (v >= 0) {
+                if (line[0] == 'l') map.left_stick = (uint8_t)v;
+                else                map.right_stick = (uint8_t)v;
+            }
+        } else if (!strcmp(line, "deadzone_left"))       map.deadzone_left = (uint8_t)atoi(eq + 1);
+        else if (!strcmp(line, "deadzone_right"))      map.deadzone_right = (uint8_t)atoi(eq + 1);
+        else if (!strcmp(line, "trigger_threshold"))  map.trigger_threshold = (uint8_t)atoi(eq + 1);
+        else if (!strcmp(line, "button_threshold"))   map.button_threshold = (uint8_t)atoi(eq + 1);
+        else
+            fprintf(stderr, "  [INPUT] padmap: unknown key '%s'\n", line);
+    }
+    fclose(f);
+    fprintf(stderr, "  [INPUT] padmap loaded from %s\n", path);
+    return &map;
+}
+
+/* SDL controller -> InputRaw (sources 0..32767, buttons 0 or 32767). */
+static void pad_raw_from_sdl(SDL_GameController *c, InputRaw *raw)
+{
+    static const struct { int btn; int src; } btnmap[] = {
+        { SDL_CONTROLLER_BUTTON_A, INPUT_SRC_SOUTH },
+        { SDL_CONTROLLER_BUTTON_B, INPUT_SRC_EAST },
+        { SDL_CONTROLLER_BUTTON_X, INPUT_SRC_WEST },
+        { SDL_CONTROLLER_BUTTON_Y, INPUT_SRC_NORTH },
+        { SDL_CONTROLLER_BUTTON_BACK, INPUT_SRC_BACK },
+        { SDL_CONTROLLER_BUTTON_GUIDE, INPUT_SRC_GUIDE },
+        { SDL_CONTROLLER_BUTTON_START, INPUT_SRC_START },
+        { SDL_CONTROLLER_BUTTON_LEFTSTICK, INPUT_SRC_LEFT_STICK_CLICK },
+        { SDL_CONTROLLER_BUTTON_RIGHTSTICK, INPUT_SRC_RIGHT_STICK_CLICK },
+        { SDL_CONTROLLER_BUTTON_LEFTSHOULDER, INPUT_SRC_LEFT_SHOULDER },
+        { SDL_CONTROLLER_BUTTON_RIGHTSHOULDER, INPUT_SRC_RIGHT_SHOULDER },
+        { SDL_CONTROLLER_BUTTON_DPAD_UP, INPUT_SRC_DPAD_UP },
+        { SDL_CONTROLLER_BUTTON_DPAD_DOWN, INPUT_SRC_DPAD_DOWN },
+        { SDL_CONTROLLER_BUTTON_DPAD_LEFT, INPUT_SRC_DPAD_LEFT },
+        { SDL_CONTROLLER_BUTTON_DPAD_RIGHT, INPUT_SRC_DPAD_RIGHT },
+    };
+    size_t i;
+    memset(raw, 0, sizeof *raw);
+    for (i = 0; i < sizeof btnmap / sizeof btnmap[0]; i++)
+        if (SDL_GameControllerGetButton(c, btnmap[i].btn))
+            raw->src[btnmap[i].src] = 32767;
+    raw->src[INPUT_SRC_LEFT_TRIGGER] =
+        (int16_t)SDL_GameControllerGetAxis(c, SDL_CONTROLLER_AXIS_TRIGGERLEFT);
+    raw->src[INPUT_SRC_RIGHT_TRIGGER] =
+        (int16_t)SDL_GameControllerGetAxis(c, SDL_CONTROLLER_AXIS_TRIGGERRIGHT);
+    raw->lx = SDL_GameControllerGetAxis(c, SDL_CONTROLLER_AXIS_LEFTX);
+    raw->ly = (int16_t)(-1 - SDL_GameControllerGetAxis(c, SDL_CONTROLLER_AXIS_LEFTY));
+    raw->rx = SDL_GameControllerGetAxis(c, SDL_CONTROLLER_AXIS_RIGHTX);
+    raw->ry = (int16_t)(-1 - SDL_GameControllerGetAxis(c, SDL_CONTROLLER_AXIS_RIGHTY));
+    /* Directional stick sources, for bindings that use them. */
+    raw->src[INPUT_SRC_LSTICK_UP]    = raw->ly > 0 ? raw->ly : 0;
+    raw->src[INPUT_SRC_LSTICK_DOWN]  = raw->ly < 0 ? -raw->ly : 0;
+    raw->src[INPUT_SRC_LSTICK_LEFT]  = raw->lx < 0 ? -raw->lx : 0;
+    raw->src[INPUT_SRC_LSTICK_RIGHT] = raw->lx > 0 ? raw->lx : 0;
+    raw->src[INPUT_SRC_RSTICK_UP]    = raw->ry > 0 ? raw->ry : 0;
+    raw->src[INPUT_SRC_RSTICK_DOWN]  = raw->ry < 0 ? -raw->ry : 0;
+    raw->src[INPUT_SRC_RSTICK_LEFT]  = raw->rx < 0 ? -raw->rx : 0;
+    raw->src[INPUT_SRC_RSTICK_RIGHT] = raw->rx > 0 ? raw->rx : 0;
+}
+
 DWORD xbox_InputGetState(DWORD dwPort, XBOX_INPUT_STATE *pState)
 {
     if (dwPort >= XBOX_MAX_CONTROLLERS || !pState)
@@ -307,45 +421,11 @@ DWORD xbox_InputGetState(DWORD dwPort, XBOX_INPUT_STATE *pState)
 
     memset(pState, 0, sizeof(XBOX_INPUT_STATE));
     pState->dwPacketNumber = ++g_packet[dwPort];
-
-    WORD btn = 0;
-    if (SDL_GameControllerGetButton(c, SDL_CONTROLLER_BUTTON_DPAD_UP))    btn |= XBOX_GAMEPAD_DPAD_UP;
-    if (SDL_GameControllerGetButton(c, SDL_CONTROLLER_BUTTON_DPAD_DOWN))  btn |= XBOX_GAMEPAD_DPAD_DOWN;
-    if (SDL_GameControllerGetButton(c, SDL_CONTROLLER_BUTTON_DPAD_LEFT))  btn |= XBOX_GAMEPAD_DPAD_LEFT;
-    if (SDL_GameControllerGetButton(c, SDL_CONTROLLER_BUTTON_DPAD_RIGHT)) btn |= XBOX_GAMEPAD_DPAD_RIGHT;
-    if (SDL_GameControllerGetButton(c, SDL_CONTROLLER_BUTTON_START))      btn |= XBOX_GAMEPAD_START;
-    if (SDL_GameControllerGetButton(c, SDL_CONTROLLER_BUTTON_BACK))       btn |= XBOX_GAMEPAD_BACK;
-    if (SDL_GameControllerGetButton(c, SDL_CONTROLLER_BUTTON_LEFTSTICK))  btn |= XBOX_GAMEPAD_LEFT_THUMB;
-    if (SDL_GameControllerGetButton(c, SDL_CONTROLLER_BUTTON_RIGHTSTICK)) btn |= XBOX_GAMEPAD_RIGHT_THUMB;
-    pState->Gamepad.wButtons = btn;
-
-    pState->Gamepad.bAnalogButtons[XBOX_BUTTON_A] =
-        SDL_GameControllerGetButton(c, SDL_CONTROLLER_BUTTON_A) ? 255 : 0;
-    pState->Gamepad.bAnalogButtons[XBOX_BUTTON_B] =
-        SDL_GameControllerGetButton(c, SDL_CONTROLLER_BUTTON_B) ? 255 : 0;
-    pState->Gamepad.bAnalogButtons[XBOX_BUTTON_X] =
-        SDL_GameControllerGetButton(c, SDL_CONTROLLER_BUTTON_X) ? 255 : 0;
-    pState->Gamepad.bAnalogButtons[XBOX_BUTTON_Y] =
-        SDL_GameControllerGetButton(c, SDL_CONTROLLER_BUTTON_Y) ? 255 : 0;
-    pState->Gamepad.bAnalogButtons[XBOX_BUTTON_BLACK] =
-        SDL_GameControllerGetButton(c, SDL_CONTROLLER_BUTTON_LEFTSHOULDER) ? 255 : 0;
-    pState->Gamepad.bAnalogButtons[XBOX_BUTTON_WHITE] =
-        SDL_GameControllerGetButton(c, SDL_CONTROLLER_BUTTON_RIGHTSHOULDER) ? 255 : 0;
-
-    /* SDL trigger axes are 0..32767 -> Xbox analog button 0..255 */
-    pState->Gamepad.bAnalogButtons[XBOX_BUTTON_LTRIGGER] =
-        (BYTE)(SDL_GameControllerGetAxis(c, SDL_CONTROLLER_AXIS_TRIGGERLEFT) >> 7);
-    pState->Gamepad.bAnalogButtons[XBOX_BUTTON_RTRIGGER] =
-        (BYTE)(SDL_GameControllerGetAxis(c, SDL_CONTROLLER_AXIS_TRIGGERRIGHT) >> 7);
-
-    /* SDL Y axis points down; the Xbox Y axis points up -- invert.
-     * Use (-1 - v) so v = -32768 does not overflow SHORT. */
-    pState->Gamepad.sThumbLX = SDL_GameControllerGetAxis(c, SDL_CONTROLLER_AXIS_LEFTX);
-    pState->Gamepad.sThumbLY =
-        (SHORT)(-1 - SDL_GameControllerGetAxis(c, SDL_CONTROLLER_AXIS_LEFTY));
-    pState->Gamepad.sThumbRX = SDL_GameControllerGetAxis(c, SDL_CONTROLLER_AXIS_RIGHTX);
-    pState->Gamepad.sThumbRY =
-        (SHORT)(-1 - SDL_GameControllerGetAxis(c, SDL_CONTROLLER_AXIS_RIGHTY));
+    {
+        InputRaw raw;
+        pad_raw_from_sdl(c, &raw);
+        xbox_InputMap_PadMap(padmap_load(), &raw, &pState->Gamepad);
+    }
     SDL_UnlockJoysticks();
 
     if (dwPort == 0)
