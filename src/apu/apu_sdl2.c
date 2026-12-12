@@ -162,11 +162,19 @@ int xa2_init(void)
 
 void xa2_shutdown(void)
 {
-    if (g_dev) {
-        SDL_PauseAudioDevice(g_dev, 1);
-        SDL_ClearQueuedAudio(g_dev);
-        SDL_CloseAudioDevice(g_dev);
-        g_dev = 0;
+    /* The APU frame thread submits concurrently (mcpx_apu_monitor_finalize
+     * runs on the guest thread at title reset). Snapshot and clear the
+     * device first so new submits bail out, then give an in-flight
+     * SDL_QueueAudio time to finish before closing: closing under it
+     * crashed inside SDL with a freed stream. */
+    SDL_AudioDeviceID dev = g_dev;
+    g_dev = 0;
+    g_initialized = 0;
+    if (dev) {
+        SDL_PauseAudioDevice(dev, 1);
+        SDL_Delay(30);
+        SDL_ClearQueuedAudio(dev);
+        SDL_CloseAudioDevice(dev);
     }
     if (g_audio_opened) {
         SDL_QuitSubSystem(SDL_INIT_AUDIO);
@@ -188,8 +196,9 @@ int xa2_is_active(void)
  * unbounded and pacing by queue depth holds it at the marks. */
 int xa2_submit_samples(const int16_t *samples, int num_samples)
 {
-    if (!g_initialized || !g_dev || num_samples <= 0) return 0;
-    if (SDL_QueueAudio(g_dev, samples,
+    SDL_AudioDeviceID dev = g_dev;
+    if (!g_initialized || !dev || num_samples <= 0) return 0;
+    if (SDL_QueueAudio(dev, samples,
                        (Uint32)num_samples * SDLA_CHANNELS * sizeof(int16_t)) != 0) {
         fprintf(stderr, "[SDL2] SDL_QueueAudio failed: %s\n", SDL_GetError());
         return 0;
@@ -202,11 +211,11 @@ int xa2_submit_samples(const int16_t *samples, int num_samples)
     if (!g_primed) {
         int low, high;
         xa2_pacing_marks(g_buf_samples, g_num_bufs, 256, &low, &high);
-        if (SDL_GetQueuedAudioSize(g_dev) / (SDLA_CHANNELS * sizeof(int16_t))
+        if (SDL_GetQueuedAudioSize(dev) / (SDLA_CHANNELS * sizeof(int16_t))
                 < (Uint32)low)
             return 1;
         g_primed = 1;
-        SDL_PauseAudioDevice(g_dev, 0);
+        SDL_PauseAudioDevice(dev, 0);
     }
     return 1;
 }
@@ -232,8 +241,9 @@ int xa2_queued_samples(void)
 {
     Uint32 bytes;
 
-    if (!g_initialized || !g_dev) return 0;
-    bytes = SDL_GetQueuedAudioSize(g_dev);
+    SDL_AudioDeviceID dev = g_dev;
+    if (!g_initialized || !dev) return 0;
+    bytes = SDL_GetQueuedAudioSize(dev);
     if (bytes == 0 && g_frames_written > 0 && g_primed) {
         if (!g_dry) {
             int64_t now = now_ms();
