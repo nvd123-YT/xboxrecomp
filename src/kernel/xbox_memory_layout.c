@@ -20,6 +20,7 @@
 #include "guest_vmem.h"
 #include "kernel_missing.h"
 #include "nv2a_flip_hold.h"
+#include "../usb/ohci.h"   /* xbox_OhciInit: MCPX USB host controllers */
 #include "platform/host_time.h"   /* xbox_HostNowNs */
 #include <stdio.h>
 #include <stdlib.h>
@@ -3638,6 +3639,11 @@ BOOL xbox_MemoryLayoutInit(const void *xbe_data, size_t xbe_size)
                                 " (DirectSound will initialise)\n",
                         XBOX_MCPX_BASE + MCPX_AC97_CODEC_STATUS);
             }
+            /* USB host controllers (OHCI): trap the register pages and
+             * serve the guest driver's TDs, so a title's own XAPI finds
+             * a pad. Self-gates on RECOMP_USB; defined but never called
+             * until now, which left every title with no controller. */
+            xbox_OhciInit();
             fprintf(stderr, "  MCPX device aperture: %u MB at Xbox VA "
                     "0x%08X (APU/AC97/USB/NIC, zeroed)\n",
                     XBOX_MCPX_SIZE / (1024 * 1024), XBOX_MCPX_BASE);
