@@ -295,7 +295,12 @@ static GLuint texture_for(const Nv2aTexture *t)
          && e->pitch == t->pitch && e->palette == t->palette) {
             /* Same descriptor, maybe new pixels: a title that streams
              * frames through one texture (Bink) rewrites it in place, so
-             * the descriptor alone cannot say the upload is still valid. */
+             * the descriptor alone cannot say the upload is still valid.
+             * Already validated this frame: skip the re-hash (a texture
+             * can be bound by many batches per flip). */
+            if (e->used == s_frame) {
+                return e->id;
+            }
             if (nv2a_backend_texture_hash(t) == e->hash) {
                 e->used = s_frame;
                 return e->id;
