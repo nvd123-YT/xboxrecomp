@@ -885,14 +885,44 @@ uint64_t nv2a_backend_texture_hash(const Nv2aTexture *tex)
                       : (size_t)tex->width * tex->height * 4u;
     if (span > (64u << 20))
         span = 64u << 20;
-    for (i = 0; i < span; i++) {
-        h ^= mem[tex->offset + i];
-        h *= 1099511628211ULL;
+    {
+        /* Four interleaved FNV lanes: the serial multiply chain is
+         * latency-bound and dominated the ack thread once every cached
+         * texture was re-fingerprinted per use. Exactness is preserved
+         * (any changed word changes its lane); lanes combine at the end. */
+        const uint8_t *p = mem + tex->offset;
+        size_t words = span / 8, tail = span % 8, k;
+        uint64_t l0 = h, l1 = h, l2 = h, l3 = h;
+        for (k = 0; k + 4 <= words; k += 4) {
+            uint64_t w0, w1, w2, w3;
+            memcpy(&w0, p + (k + 0) * 8, 8);
+            memcpy(&w1, p + (k + 1) * 8, 8);
+            memcpy(&w2, p + (k + 2) * 8, 8);
+            memcpy(&w3, p + (k + 3) * 8, 8);
+            l0 = (l0 ^ w0) * 1099511628211ULL;
+            l1 = (l1 ^ w1) * 1099511628211ULL;
+            l2 = (l2 ^ w2) * 1099511628211ULL;
+            l3 = (l3 ^ w3) * 1099511628211ULL;
+        }
+        for (; k < words; k++) {
+            uint64_t w;
+            memcpy(&w, p + k * 8, 8);
+            l0 = (l0 ^ w) * 1099511628211ULL;
+        }
+        h = (l0 ^ (l1 * 1099511628211ULL) ^ (l2 * 0x100000001B3ULL)
+             ^ (l3 * 0xC2B2AE3D27D4EB4FULL));
+        for (k = 0; k < tail; k++) {
+            h ^= p[words * 8 + k];
+            h *= 1099511628211ULL;
+        }
     }
     if (tex->palette) {
         const uint8_t *clut = mem + tex->palette;
-        for (i = 0; i < 1024; i++) {
-            h ^= clut[i];
+        size_t k;
+        for (k = 0; k < 128; k++) {
+            uint64_t w;
+            memcpy(&w, clut + k * 8, 8);
+            h ^= w;
             h *= 1099511628211ULL;
         }
     }
