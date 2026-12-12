@@ -62,11 +62,29 @@ static uint32_t s_fbo_w, s_fbo_h;
  * then decoded black guest RAM -- leaving a black frame with only the
  * direct-to-display HUD visible. The s_fbo* globals mirror the slot most
  * recently bound, which is what flip presents. */
-typedef struct { uint32_t va, w, h, used; GLuint fbo, tex, depth; } GlSurf;
+typedef struct { uint32_t va, w, h, gw, gh, used; GLuint fbo, tex, depth; } GlSurf;
 static GlSurf s_surfs[8];
 static int    s_surf_count;
 static uint32_t s_surf_clock;
 static uint32_t s_cur_surf_va;
+static GlSurf *s_cur_surf;
+
+/* RECOMP_RENDER_SCALE=<float>: internal render resolution multiplier for
+ * graphical upscale (1 = guest native, 6 = 7680-wide from a 1280 surface).
+ * FBOs are allocated at guest*scale; the vertex shader still maps guest
+ * pixels through uSize, so NDC is unchanged and sampling a surface by its
+ * guest dims still matches (surf_find keys on gw/gh). */
+static float render_scale(void)
+{
+    static float v = -1.0f;
+    if (v < 0) {
+        const char *e = getenv("RECOMP_RENDER_SCALE");
+        v = e ? strtof(e, NULL) : 1.0f;
+        if (v < 0.25f) v = 0.25f;
+        if (v > 16.0f) v = 16.0f;
+    }
+    return v;
+}
 /* Scratch target for copying a surface texture that a draw samples while
  * rendering into it (GL feedback loop). */
 static GLuint s_copy_fbo, s_copy_tex;
@@ -273,11 +291,11 @@ static int ensure_fbo(uint32_t va, uint32_t w, uint32_t h)
      * with only the later HUD visible. Cutscenes, which skip the minimap
      * pass, rendered fine. */
     for (i = 0; i < s_surf_count; i++)
-        if (s_surfs[i].va == va && s_surfs[i].w == w && s_surfs[i].h == h) { sf = &s_surfs[i]; break; }
-    if (sf && sf->fbo && sf->w == w && sf->h == h) {
+        if (s_surfs[i].va == va && s_surfs[i].gw == w && s_surfs[i].gh == h) { sf = &s_surfs[i]; break; }
+    if (sf && sf->fbo) {
         sf->used = ++s_surf_clock;
         s_fbo = sf->fbo; s_fbo_tex = sf->tex; s_fbo_depth = sf->depth;
-        s_fbo_w = w; s_fbo_h = h; s_cur_surf_va = va;
+        s_fbo_w = sf->w; s_fbo_h = sf->h; s_cur_surf_va = va; s_cur_surf = sf;
         return 1;
     }
     if (!sf) {
@@ -292,7 +310,19 @@ static int ensure_fbo(uint32_t va, uint32_t w, uint32_t h)
         sf->va = va;
     }
     surf_delete(sf);
-    sf->w = w; sf->h = h; sf->used = ++s_surf_clock;
+    {
+        /* Allocated (render) size: guest dims * RECOMP_RENDER_SCALE,
+         * clamped so a stray env cannot ask for a gigantic target. */
+        float sc = render_scale();
+        uint32_t fw = (uint32_t)(w * sc + 0.5f), fh = (uint32_t)(h * sc + 0.5f);
+        if (fw < 1) fw = 1;
+        if (fh < 1) fh = 1;
+        if (fw > 8192) fw = 8192;
+        if (fh > 8192) fh = 8192;
+        sf->gw = w; sf->gh = h; sf->w = fw; sf->h = fh;
+        w = fw; h = fh;
+    }
+    sf->used = ++s_surf_clock;
     glGenTextures(1, &sf->tex);
     glBindTexture(GL_TEXTURE_2D, sf->tex);
     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, (GLsizei)w, (GLsizei)h, 0,
@@ -316,7 +346,7 @@ static int ensure_fbo(uint32_t va, uint32_t w, uint32_t h)
     }
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
     s_fbo = sf->fbo; s_fbo_tex = sf->tex; s_fbo_depth = sf->depth;
-    s_fbo_w = w; s_fbo_h = h; s_cur_surf_va = va;
+    s_fbo_w = w; s_fbo_h = h; s_cur_surf_va = va; s_cur_surf = sf;
     s_clear_depth_raw = 0;
     return 1;
 }
@@ -326,7 +356,7 @@ static GlSurf *surf_find(uint32_t va, uint32_t w, uint32_t h)
 {
     int i;
     for (i = 0; i < s_surf_count; i++)
-        if (s_surfs[i].va == va && s_surfs[i].w == w && s_surfs[i].h == h
+        if (s_surfs[i].va == va && s_surfs[i].gw == w && s_surfs[i].gh == h
             && s_surfs[i].tex)
             return &s_surfs[i];
     return NULL;
@@ -363,7 +393,7 @@ static GLuint texture_for(const Nv2aTexture *t)
          * decoded below as before. */
         GLuint id = sf->tex;
         uint32_t minf = (t->filter >> 16) & 0xFF;
-        if (sf->va == s_cur_surf_va && sf->w == s_fbo_w && sf->h == s_fbo_h) {
+        if (sf == s_cur_surf) {
             /* Sampling the surface being rendered into: copy it out first
              * (a feedback loop is undefined behaviour in GL). */
             if (s_copy_fbo && (s_copy_w != sf->w || s_copy_h != sf->h)) {
@@ -406,7 +436,7 @@ static GLuint texture_for(const Nv2aTexture *t)
         if (getenv("RECOMP_GL_SURFACE_TEX"))
             fprintf(stderr, "  [GL] surface-as-texture %08X (%ux%u)%s\n",
                     sf->va, sf->w, sf->h,
-                    (sf->va == s_cur_surf_va && sf->w == s_fbo_w && sf->h == s_fbo_h) ? " (copied)" : "");
+                    sf == s_cur_surf ? " (copied)" : "");
         {
             /* RECOMP_GL_SURF_DUMP=<prefix>: sample the surface texture's
              * actual contents (mean brightness + periodic BMP), to tell
@@ -583,7 +613,7 @@ static void gl_clear(const Nv2aSurface *s, const Nv2aRenderState *rs,
     if (!init_context() || !ensure_fbo(s->color_va, s->width, s->height))
         return;
     glBindFramebuffer(GL_FRAMEBUFFER, s_fbo);
-    glViewport(0, 0, (GLsizei)s->width, (GLsizei)s->height);
+    glViewport(0, 0, (GLsizei)s_fbo_w, (GLsizei)s_fbo_h);
     glDisable(GL_SCISSOR_TEST);
 
     s_depth_min = rs->depth_min;
@@ -689,7 +719,7 @@ static void gl_draw(const Nv2aSurface *s, const Nv2aBatch *b)
     s_last_aa_y = s->aa_sy ? s->aa_sy : 1;
 
     glBindFramebuffer(GL_FRAMEBUFFER, s_fbo);
-    glViewport(0, 0, (GLsizei)s->width, (GLsizei)s->height);
+    glViewport(0, 0, (GLsizei)s_fbo_w, (GLsizei)s_fbo_h);
 
     {
         /* RECOMP_GL_SKIP_FADE=1: drop fullscreen blended quads (the
