@@ -380,6 +380,34 @@ static uint32_t s_frame;
 static uint8_t *s_tex_scratch;
 static size_t   s_tex_scratch_cap;
 
+/* Guest RAM changed wholesale (save-state load / rewind): every cached
+ * texture's content hash is stale. Drop the cache (ids deleted);
+ * surface FBOs keep their contents and reconverge next frame. */
+static volatile int s_invalidate_pending;
+
+void xbox_Nv2aGlInvalidateTextures(void)
+{
+    /* Callable from any thread (the presenter on save-state load):
+     * only flags it. The deletion itself runs on the GL thread at
+     * the next draw/clear, where the context is current -- calling
+     * glDeleteTextures from the presenter thread crashed (no GL
+     * context there). */
+    s_invalidate_pending = 1;
+}
+
+static void gl_invalidate_run(void)
+{
+    int i;
+    if (!s_invalidate_pending || !s_ready)
+        return;
+    s_invalidate_pending = 0;
+    for (i = 0; i < s_texture_count; i++)
+        if (s_textures[i].id)
+            glDeleteTextures(1, &s_textures[i].id);
+    memset(s_textures, 0, sizeof s_textures);
+    s_texture_count = 0;
+}
+
 static GLuint texture_for(const Nv2aTexture *t)
 {
     int i, slot = -1;
@@ -612,6 +640,7 @@ static void gl_clear(const Nv2aSurface *s, const Nv2aRenderState *rs,
 
     if (!init_context() || !ensure_fbo(s->color_va, s->width, s->height))
         return;
+    gl_invalidate_run();
     glBindFramebuffer(GL_FRAMEBUFFER, s_fbo);
     glViewport(0, 0, (GLsizei)s_fbo_w, (GLsizei)s_fbo_h);
     glDisable(GL_SCISSOR_TEST);
@@ -713,6 +742,7 @@ static void gl_draw(const Nv2aSurface *s, const Nv2aBatch *b)
 
     if (!init_context() || !ensure_fbo(s->color_va, s->width, s->height))
         return;
+    gl_invalidate_run();
     if (b->count < 3 || !b->vertices)
         return;
     s_last_aa_x = s->aa_sx ? s->aa_sx : 1;

@@ -20,6 +20,7 @@
  */
 
 #include "apu_state.h"
+#include "../kernel/save_state.h"
 #include "apu.h"
 #include "apu_xaudio2.h"
 #include "apu_wav.h"
@@ -1327,7 +1328,9 @@ static void *mcpx_apu_frame_thread(void *arg)
     ApuFrameGap gap = { 0 };
     qemu_mutex_lock(&d->lock);
 
+    xbox_EmuRegisterThread();
     while (!qatomic_read(&d->exiting)) {
+        xbox_EmuParkPoint();
         if (d->pause_requested && !g_test_tone.active && !g_mixer_active_count) {
             gap.from_us = 0;
             d->is_idle = true;

@@ -15,6 +15,7 @@
  */
 
 #include "kernel.h"
+#include "save_state.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -52,6 +53,55 @@ static DWORD xbox_nt_timeout_to_ms(PLARGE_INTEGER Timeout)
     if (diff <= 0)
         return 0;
     return (DWORD)(diff / 10000);
+}
+
+
+/* Wait in 5 ms slices, parking between slices while a snapshot is
+ * being taken, so a guest thread blocked here (the common case) is
+ * actually parked for the copy instead of holding guest state
+ * mid-flight. Timeout accounting uses the tick clock; alertable
+ * waits still return on alert. */
+static DWORD wait_sliced_single(HANDLE h, DWORD ms_total, BOOL alertable)
+{
+    ULONGLONG t0 = GetTickCount64();
+    for (;;) {
+        DWORD slice = 5, result;
+        xbox_EmuParkPoint();
+        if (ms_total != INFINITE) {
+            ULONGLONG elapsed = GetTickCount64() - t0;
+            if (elapsed >= ms_total)
+                return WAIT_TIMEOUT;
+            if (ms_total - elapsed < slice)
+                slice = (DWORD)(ms_total - elapsed);
+        }
+        result = WaitForSingleObjectEx(h, slice, alertable);
+        if (result != WAIT_TIMEOUT)
+            return result;
+        if (ms_total == 0)
+            return WAIT_TIMEOUT;
+    }
+}
+
+static DWORD wait_sliced_multiple(DWORD count, HANDLE *objs, BOOL wait_all,
+                                  DWORD ms_total, BOOL alertable)
+{
+    ULONGLONG t0 = GetTickCount64();
+    for (;;) {
+        DWORD slice = 5, result;
+        xbox_EmuParkPoint();
+        if (ms_total != INFINITE) {
+            ULONGLONG elapsed = GetTickCount64() - t0;
+            if (elapsed >= ms_total)
+                return WAIT_TIMEOUT;
+            if (ms_total - elapsed < slice)
+                slice = (DWORD)(ms_total - elapsed);
+        }
+        result = WaitForMultipleObjectsEx(count, objs, wait_all, slice, alertable);
+        if (result != WAIT_TIMEOUT)
+            return result;
+        if (ms_total == 0)
+            return WAIT_TIMEOUT;
+    }
 }
 
 /* ============================================================================
@@ -231,7 +281,7 @@ NTSTATUS __stdcall xbox_NtWaitForSingleObject(
 {
     DWORD ms = xbox_nt_timeout_to_ms(Timeout);
     ULONGLONG t0 = wait_log_on() ? GetTickCount64() : 0;
-    DWORD result = WaitForSingleObjectEx(Handle, ms, Alertable);
+    DWORD result = wait_sliced_single(Handle, ms, Alertable);
     if (wait_log_on())
         wait_log("NtWaitForSingleObject", Handle, ms, result, t0);
     return xbox_wait_result_to_ntstatus(result, 1);
@@ -254,7 +304,7 @@ NTSTATUS __stdcall xbox_NtWaitForSingleObjectEx(
     (void)WaitMode;
 
     ULONGLONG t0 = wait_log_on() ? GetTickCount64() : 0;
-    result = WaitForSingleObjectEx(Handle, ms, Alertable);
+    result = wait_sliced_single(Handle, ms, Alertable);
     if (wait_log_on())
         wait_log("NtWaitForSingleObjectEx", Handle, ms, result, t0);
     return xbox_wait_result_to_ntstatus(result, 1);
@@ -274,7 +324,7 @@ NTSTATUS __stdcall xbox_NtWaitForMultipleObjectsEx(
     /* WaitType: 0 = WaitAll, 1 = WaitAny (matches NT definitions) */
     bWaitAll = (WaitType == 0) ? TRUE : FALSE;
 
-    result = WaitForMultipleObjectsEx(Count, Handles, bWaitAll, ms, Alertable);
+    result = wait_sliced_multiple(Count, Handles, bWaitAll, ms, Alertable);
     return xbox_wait_result_to_ntstatus(result, Count);
 }
 
@@ -302,7 +352,7 @@ NTSTATUS __stdcall xbox_KeWaitForSingleObject(
     HANDLE hObject = (HANDLE)Object;
     DWORD ms = xbox_nt_timeout_to_ms(Timeout);
     ULONGLONG t0 = wait_log_on() ? GetTickCount64() : 0;
-    DWORD result = WaitForSingleObjectEx(hObject, ms, Alertable);
+    DWORD result = wait_sliced_single(hObject, ms, Alertable);
     if (wait_log_on())
         wait_log("KeWaitForSingleObject", hObject, ms, result, t0);
     return xbox_wait_result_to_ntstatus(result, 1);
@@ -326,8 +376,8 @@ NTSTATUS __stdcall xbox_KeWaitForMultipleObjects(
     DWORD ms = xbox_nt_timeout_to_ms(Timeout);
 
     /* Objects[] is an array of PVOID which we treat as HANDLE[] */
-    DWORD result = WaitForMultipleObjectsEx(Count, (HANDLE*)Objects,
-                                            bWaitAll, ms, Alertable);
+    DWORD result = wait_sliced_multiple(Count, (HANDLE*)Objects,
+                                        bWaitAll, ms, Alertable);
     return xbox_wait_result_to_ntstatus(result, Count);
 }
 

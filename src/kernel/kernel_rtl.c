@@ -8,6 +8,7 @@
  */
 
 #include "kernel.h"
+#include "save_state.h"
 /* RECOMP_TLS, and the guest stack pointer the contention report walks. */
 #include "xbox_memory_layout.h"
 #include "platform/host_time.h"   /* xbox_HostNowNs, for the stuck-lock watch */
@@ -767,6 +768,7 @@ static void xbox_cs_clear_owner(CRITICAL_SECTION* cs)
 
 VOID __stdcall xbox_RtlEnterCriticalSection(PRTL_CRITICAL_SECTION CriticalSection)
 {
+    xbox_EmuParkPoint();
     if (g_cs_single_mode == 2) {           /* guest-struct mode */
         uint8_t* g = (uint8_t*)CriticalSection;
         uint32_t gva = (uint32_t)((uintptr_t)g - (uintptr_t)g_xbox_mem_offset);
@@ -798,7 +800,9 @@ VOID __stdcall xbox_RtlEnterCriticalSection(PRTL_CRITICAL_SECTION CriticalSectio
                 HANDLE sem = xbox_cs_sem(gva, 1);
                 if (sem) {
                     cs_watch("wait", CriticalSection);
-                    WaitForSingleObject(sem, INFINITE);
+                    /* Sliced so a snapshot can park this waiter. */
+                    while (WaitForSingleObject(sem, 5) == WAIT_TIMEOUT)
+                        xbox_EmuParkPoint();
                     *owner = me;
                     *rec = 1;
                     cs_watch("woke", CriticalSection);
@@ -806,8 +810,10 @@ VOID __stdcall xbox_RtlEnterCriticalSection(PRTL_CRITICAL_SECTION CriticalSectio
                     /* No semaphore room (table full): the bytes are still
                      * ours to wait on -- spin at yield priority rather than
                      * split the lock with the shadow path. */
-                    while (InterlockedCompareExchange(lock, 0, -1) != -1)
+                    while (InterlockedCompareExchange(lock, 0, -1) != -1) {
+                        xbox_EmuParkPoint();
                         SwitchToThread();
+                    }
                     *owner = me;
                     *rec = 1;
                 }

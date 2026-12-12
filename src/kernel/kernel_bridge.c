@@ -26,6 +26,7 @@
  */
 
 #include "kernel.h"
+#include "save_state.h"
 #include "guest_vmem.h"
 #include "kernel_missing.h"
 #include "xbox_memory_layout.h"
@@ -729,6 +730,8 @@ static DWORD WINAPI bridge_thread_main(LPVOID param)
 {
     struct bridge_thread_start *s = (struct bridge_thread_start *)param;
     recomp_func_t fn = s->fn;
+
+    xbox_EmuRegisterThread();
     uint32_t ctx1 = s->ctx1, ctx2 = s->ctx2;
 
     /* Own register set (RECOMP_TLS), own simulated stack -- and own TIB.
@@ -782,6 +785,7 @@ static DWORD WINAPI bridge_thread_main(LPVOID param)
      * PsTerminateSystemThread(STATUS_SUCCESS). */
     thobj_exit(g_thread_obj_va, 0);
     g_thread_obj_va = 0;
+    xbox_EmuUnregisterThread();
     return 0;
 }
 
@@ -2037,6 +2041,7 @@ static HANDLE ke_guest_event_prepare(uint32_t guest_va, int *type)
 /* ── KeSetEvent (ordinal 145) ────────────────────────────── */
 static void bridge_KeSetEvent(void)
 {
+    xbox_EmuParkPoint();
     uint32_t guest_va = STACK_ARG(0);
     uint32_t increment = STACK_ARG(1);
     uint32_t wait = STACK_ARG(2);
@@ -2069,6 +2074,7 @@ static void bridge_KeSetEvent(void)
 /* ── KeWaitForSingleObject (ordinal 159) ─────────────────── */
 static void bridge_KeWaitForSingleObject(void)
 {
+    xbox_EmuParkPoint();
     uint32_t object = STACK_ARG(0);
     uint32_t wait_reason = STACK_ARG(1);
     uint32_t wait_mode = STACK_ARG(2);
@@ -2111,6 +2117,7 @@ static void bridge_KeWaitForSingleObject(void)
  */
 static void bridge_NtWaitForSingleObject(void)
 {
+    xbox_EmuParkPoint();
     HANDLE   handle      = bridge_resolve_handle(STACK_ARG(0));
     uint32_t alertable   = STACK_ARG(1);
     uint32_t timeout_ptr = STACK_ARG(2);
@@ -2166,6 +2173,7 @@ static HANDLE bridge_resolve_handle(uint32_t token);
 
 static void bridge_NtWaitForSingleObjectEx(void)
 {
+    xbox_EmuParkPoint();
     HANDLE   handle      = bridge_resolve_handle(STACK_ARG(0));
     uint32_t wait_mode   = STACK_ARG(1);
     uint32_t alertable   = STACK_ARG(2);
@@ -2223,6 +2231,7 @@ static void bridge_NtWaitForSingleObjectEx(void)
  */
 static void bridge_NtWaitForMultipleObjectsEx(void)
 {
+    xbox_EmuParkPoint();
     uint32_t count       = STACK_ARG(0);
     uint32_t handles_va  = STACK_ARG(1);
     uint32_t wait_type   = STACK_ARG(2);
@@ -2357,6 +2366,7 @@ static void bridge_NtUserIoApcDispatcher(void)
  * title into a hot spin. Halo's cache-partition setup retries this way. */
 static void bridge_KeDelayExecutionThread(void)
 {
+    xbox_EmuParkPoint();
     uint32_t wait_mode    = STACK_ARG(0);
     uint32_t alertable    = STACK_ARG(1);
     uint32_t interval_ptr = STACK_ARG(2);
@@ -2951,8 +2961,11 @@ static DWORD WINAPI kernel_vblank_ack_thread(LPVOID unused)
     int r = XBOX_VBL_ACK_ON_TIME;
 
     (void)unused;
+    xbox_EmuRegisterThread();
     for (;;) {
         long late_ms;
+
+        xbox_EmuParkPoint();
 
         if (r != XBOX_VBL_ACK_REARMED)
             WaitForSingleObject(g_vbl_ack_event, INFINITE);
@@ -3805,6 +3818,8 @@ static void kernel_timer_loop_ns(void)
     xbox_HostTimerThreadInit();
     for (;;) {
         uint64_t now, vbl_next, target;
+
+        xbox_EmuParkPoint();
         long long now_ms, timer_due;
         int ran, busy;
 
@@ -3871,10 +3886,12 @@ static DWORD WINAPI kernel_timer_thread(LPVOID unused)
         /* Neither the 60 Hz vblank nor the gate: the 10 ms tick, the
          * vblank tick when RECOMP_VBLANK asks for it, DPCs before due
          * timers. */
+        xbox_EmuRegisterThread();
         for (;;) {
             long long timer_due;
             int ran;
 
+            xbox_EmuParkPoint();
             Sleep(10);
             kernel_vblank_tick();  /* the GPU's frame clock */
             kernel_gpu_trap_tick();
@@ -4442,6 +4459,7 @@ static void bridge_RtlInitAnsiString(void)
 /* ── NtCreateFile (ordinal 190, 9 args = 36 bytes) ─────── */
 static void bridge_NtCreateFile(void)
 {
+    xbox_EmuParkPoint();
     uint32_t handle_va   = STACK_ARG(0);  /* PHANDLE */
     uint32_t access      = STACK_ARG(1);  /* ACCESS_MASK */
     uint32_t obj_attrs   = STACK_ARG(2);  /* POBJECT_ATTRIBUTES */
@@ -4826,6 +4844,7 @@ static int bridge_async_io_enabled(void)
 /* ── NtReadFile (ordinal 219, 8 args = 32 bytes) ──────── */
 static void bridge_NtReadFile(void)
 {
+    xbox_EmuParkPoint();
     HANDLE   handle    = bridge_resolve_handle(STACK_ARG(0));
     uint32_t iostatus  = STACK_ARG(4);
     uint32_t buffer_va = STACK_ARG(5);
@@ -5227,6 +5246,7 @@ static void bridge_IoCreateFile(void)
 
 static void bridge_NtDeviceIoControlFile(void)
 {
+    xbox_EmuParkPoint();
     uint32_t handle  = STACK_ARG(0);
     uint32_t ios_va  = STACK_ARG(4);
     uint32_t ioctl   = STACK_ARG(5);
@@ -6000,6 +6020,7 @@ static void bridge_KeAlertThread(void)
 
 static void bridge_KeWaitForMultipleObjects(void)
 {
+    xbox_EmuParkPoint();
     uint32_t count      = STACK_ARG(0);
     uint32_t objects_va = STACK_ARG(1);
     uint32_t wait_type  = STACK_ARG(2);

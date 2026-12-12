@@ -46,6 +46,7 @@
 #include <time.h>
 
 #include "video_player.h"
+#include "../kernel/save_state.h"
 #include "keyboard_sdl.h"     /* src/input: keys into the pad stand-in */
 #include "xinput_xbox.h"
 
@@ -1136,6 +1137,27 @@ int xbox_HostWindowMain(int (*guest_main)(void))
          * the loop. */
         if (SDL_WaitEventTimeout(&ev, (shown_seq && !s_menu_open) ? 100 : 16)) {
             do {
+                /* Save-state hotkeys: F5 save, F9 load, F6 rewind step,
+                 * F8 toggle rewind recording. Handled here (presenter
+                 * thread); the snapshot parks the emulation threads. */
+                if (ev.type == SDL_KEYDOWN && !ev.key.repeat) {
+                    int handled = 1;
+                    switch (ev.key.keysym.sym) {
+                    case SDLK_F5: xbox_SaveStateSave(NULL); break;
+                    case SDLK_F9: xbox_SaveStateLoad(NULL); break;
+                    case SDLK_F6: xbox_RewindStepBack(); break;
+                    case SDLK_F8:
+                        xbox_RewindSetEnabled(!xbox_RewindEnabled());
+                        fprintf(stderr, "  [STATE] rewind recording %s\n",
+                                xbox_RewindEnabled() ? "on" : "off");
+                        break;
+                    default: handled = 0; break;
+                    }
+                    if (handled) {
+                        dirty = 1;
+                        continue;
+                    }
+                }
                 if (s_menu_open) {
                     if (ev.type == SDL_KEYDOWN || ev.type == SDL_KEYUP)
                         menu_key(&ev);
@@ -1165,6 +1187,30 @@ int xbox_HostWindowMain(int (*guest_main)(void))
                 if (s_menu_open || ev.type == SDL_KEYDOWN || ev.type == SDL_KEYUP)
                     dirty = 1;
             } while (SDL_PollEvent(&ev));
+        }
+
+        xbox_RewindTick();
+        {
+            /* RECOMP_STATE_TEST=<flip>: save at that flip, load 600 flips
+             * later -- exercises park/copy/restore without a keyboard. */
+            static const char *st = (const char *)-1;
+            static int stage;
+            if (st == (const char *)-1)
+                st = getenv("RECOMP_STATE_TEST");
+            if (st && *st) {
+                unsigned long at = strtoul(st, NULL, 10);
+                if (!stage && s_flips >= at) {
+                    stage = 1;
+                    fprintf(stderr, "  [STATE] autotest save at flip %llu\n",
+                            (unsigned long long)s_flips);
+                    xbox_SaveStateSave(NULL);
+                } else if (stage == 1 && s_flips >= at + 600) {
+                    stage = 2;
+                    fprintf(stderr, "  [STATE] autotest load at flip %llu\n",
+                            (unsigned long long)s_flips);
+                    xbox_SaveStateLoad(NULL);
+                }
+            }
         }
 
         /* Display settings changed in the menu: resize the window and, for

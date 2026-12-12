@@ -7,6 +7,7 @@
  * that decides how the rest gets built.
  */
 #include "ohci.h"
+#include "../kernel/save_state.h"
 #include "../platform/mmio_decode.h"
 #include "../platform/mmio_decode_a64.h"
 #include "../platform/mmio_decode_x86_64.h"
@@ -1093,8 +1094,11 @@ static DWORD WINAPI ohci_thread(LPVOID unused)
         g_fs_base = tib;
     }
 
+    xbox_EmuRegisterThread();
     for (;;) {
         OhciController *hc = &s_hc[s_device_hc];
+
+        xbox_EmuParkPoint();
         uint32_t control, enable, status;
         uint32_t pass_done = 0;     /* this pass's done queue, newest first */
 

@@ -13,6 +13,7 @@
 #include "xinput_xbox.h"
 #include "keyboard.h"
 #include "mkb_input.h"
+#include "../kernel/save_state.h"
 #include <stdlib.h>
 #include <string.h>
 
@@ -406,6 +407,9 @@ static void pad_raw_from_sdl(SDL_GameController *c, InputRaw *raw)
 
 DWORD xbox_InputGetState(DWORD dwPort, XBOX_INPUT_STATE *pState)
 {
+    /* The guest polls input every frame: a reliable park point for
+     * the guest main thread during snapshots. */
+    xbox_EmuParkPoint();
     if (dwPort >= XBOX_MAX_CONTROLLERS || !pState)
         return ERROR_DEVICE_NOT_CONNECTED;
 

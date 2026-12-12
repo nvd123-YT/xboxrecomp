@@ -16,6 +16,7 @@
 #define _GNU_SOURCE   /* glibc declares dladdr/Dl_info (RECOMP_WATCH) only under it */
 #endif
 #include "xbox_memory_layout.h"
+#include "save_state.h"
 #include "kernel.h"
 #include "guest_vmem.h"
 #include "kernel_missing.h"
@@ -858,6 +859,12 @@ extern bool apu_hook_handle_mmio_posix(void *ucv, uintptr_t fault_addr,
  * returns 0. */
 int xbox_PosixMmioFault(void *ucv, uintptr_t fault)
 {
+    /* Park here too: the guest main thread touches NV2A registers by
+     * fault on its way to every pushbuffer kick, so it reaches this
+     * handler every frame. Sleeping in the handler is safe here --
+     * nothing is locked yet, the faulting instruction simply has not
+     * executed yet when we park. */
+    xbox_EmuParkPoint();
 #if defined(__aarch64__) || (defined(__x86_64__) && defined(__linux__))
     uint32_t va;
 
@@ -1728,7 +1735,9 @@ int xbox_Nv2aPgraphWaitAck(uint32_t timeout_ms) { (void)timeout_ms; return 1; }
 static DWORD WINAPI nv2a_ack_thread(LPVOID param)
 {
     volatile uint32_t *regs = (volatile uint32_t *)param;
+    xbox_EmuRegisterThread();
     while (!InterlockedCompareExchange(&g_nv2a_ack_stop, 0, 0)) {
+        xbox_EmuParkPoint();
         /* A flip held for its vblank (nv2a_flip_hold.h): this pass walks
          * nothing, leaves DMA_GET where it is and acknowledges no PFB flush,
          * which is how the title feels the console's FLIP_STALL. Nothing is
