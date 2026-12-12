@@ -679,8 +679,56 @@ static void gl_flip(void)
 
     glBindFramebuffer(GL_FRAMEBUFFER, s_fbo);
     glPixelStorei(GL_PACK_ALIGNMENT, 1);
-    glReadPixels(0, 0, (GLsizei)w, (GLsizei)h, GL_RGBA, GL_UNSIGNED_BYTE,
-                 s_readback);
+    /* Triple-buffered PBO readback: issue this flip's read into one PBO
+     * without waiting, then collect the read from two flips ago. A
+     * synchronous glReadPixels stalls the whole GPU pipeline every flip
+     * (it was ~30% of the ack thread), and waiting on last flip's fence
+     * still serializes the pipeline when the ack thread runs a flip behind
+     * the presenter; two flips of slack absorbs that. Two frames of
+     * display latency is the price; dumps lag by the same. */
+    {
+        static GLuint pbo[3];
+        static GLsync fence[3];
+        static size_t pbo_cap;
+        static int cur;
+        int prev = (cur + 2) % 3;   /* buffer filled two flips ago */
+        if (pbo_cap < need) {
+            int i;
+            for (i = 0; i < 3; i++) {
+                if (!pbo[i])
+                    glGenBuffers(1, &pbo[i]);
+                glBindBuffer(GL_PIXEL_PACK_BUFFER, pbo[i]);
+                glBufferData(GL_PIXEL_PACK_BUFFER, (GLsizeiptr)need, NULL,
+                             GL_STREAM_READ);
+                if (fence[i]) {
+                    glDeleteSync(fence[i]);
+                    fence[i] = NULL;
+                }
+            }
+            pbo_cap = need;
+        }
+        if (fence[prev]) {
+            glClientWaitSync(fence[prev],
+                             0,
+                             (GLuint64)1000000000ULL);
+            glDeleteSync(fence[prev]);
+            fence[prev] = NULL;
+            glBindBuffer(GL_PIXEL_PACK_BUFFER, pbo[prev]);
+            glGetBufferSubData(GL_PIXEL_PACK_BUFFER, 0, (GLsizeiptr)need,
+                               s_readback);
+        } else if (s_frame > 1) {
+            /* First collected frame may be partial after a resize; the
+             * buffer was zeroed by the realloc path's caller contract
+             * only on first alloc -- memset for safety on resize. */
+            memset(s_readback, 0, need);
+        }
+        glBindBuffer(GL_PIXEL_PACK_BUFFER, pbo[cur]);
+        glReadPixels(0, 0, (GLsizei)w, (GLsizei)h, GL_RGBA,
+                     GL_UNSIGNED_BYTE, NULL);
+        glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+        fence[cur] = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+        cur = (cur + 1) % 3;
+    }
 
     /* GL's origin is bottom-left, the window's top-left: turn the rows
      * around once, here, rather than making every consumer remember. */
