@@ -53,8 +53,27 @@ static GLuint s_prog, s_vao, s_vbo;
 static GLuint s_fbo, s_fbo_tex, s_fbo_depth;
 static uint32_t s_fbo_w, s_fbo_h;
 
+/* Render targets are per colour surface, keyed by guest VA. A title that
+ * renders to an offscreen surface and then blits it to the display surface
+ * by sampling it as a texture (Hit & Run does; so do shadow and reflection
+ * passes everywhere) needs the offscreen content to survive the blit draw,
+ * whose own target has a different size. One shared FBO recreated on size
+ * change destroyed the scene before the blit sampled it -- and the blit
+ * then decoded black guest RAM -- leaving a black frame with only the
+ * direct-to-display HUD visible. The s_fbo* globals mirror the slot most
+ * recently bound, which is what flip presents. */
+typedef struct { uint32_t va, w, h, used; GLuint fbo, tex, depth; } GlSurf;
+static GlSurf s_surfs[8];
+static int    s_surf_count;
+static uint32_t s_surf_clock;
+static uint32_t s_cur_surf_va;
+/* Scratch target for copying a surface texture that a draw samples while
+ * rendering into it (GL feedback loop). */
+static GLuint s_copy_fbo, s_copy_tex;
+static uint32_t s_copy_w, s_copy_h;
+
 static GLint s_u_size, s_u_z, s_u_tex, s_u_tex_size, s_u_use_tex,
-             s_u_alpha_test, s_u_alpha_ref;
+             s_u_alpha_test, s_u_alpha_ref, s_u_force_white, s_u_force_uv;
 
 static uint8_t *s_readback;
 static size_t   s_readback_cap;
@@ -98,12 +117,15 @@ static const char *FS =
 "uniform int uUseTex;\n"
 "uniform int uAlphaTest;\n"
 "uniform float uAlphaRef;\n"
+"uniform float uForceWhite;\n"
+"uniform float uForceUV;\n"
 "out vec4 oColor;\n"
 "void main() {\n"
 "    vec4 t = vec4(1.0);\n"
 "    if (uUseTex != 0)\n"
-"        t = texture(uTex, vUV / uTexSize);\n"
+"        t = texture(uTex, uForceUV != 0.0 ? vec2(0.5) : vUV / uTexSize);\n"
 "    vec4 c = vColor * t;\n"
+    "    if (uForceWhite != 0.0) c = t;\n"
 "    if (uAlphaTest != 0 && c.a < uAlphaRef)\n"
 "        discard;\n"
 "    oColor = c;\n"
@@ -197,6 +219,8 @@ static int init_context(void)
     s_u_tex_size   = glGetUniformLocation(s_prog, "uTexSize");
     s_u_use_tex    = glGetUniformLocation(s_prog, "uUseTex");
     s_u_alpha_test = glGetUniformLocation(s_prog, "uAlphaTest");
+    s_u_force_white = glGetUniformLocation(s_prog, "uForceWhite");
+    s_u_force_uv = glGetUniformLocation(s_prog, "uForceUV");
     s_u_alpha_ref  = glGetUniformLocation(s_prog, "uAlphaRef");
 
     glGenVertexArrays(1, &s_vao);
@@ -224,45 +248,88 @@ static int init_context(void)
     return 1;
 }
 
-/* (Re)create the surface-sized colour + depth buffers. */
-static int ensure_fbo(uint32_t w, uint32_t h)
+static void surf_delete(GlSurf *sf)
 {
+    if (sf->fbo)   glDeleteFramebuffers(1, &sf->fbo);
+    if (sf->tex)   glDeleteTextures(1, &sf->tex);
+    if (sf->depth) glDeleteRenderbuffers(1, &sf->depth);
+    sf->fbo = sf->tex = sf->depth = 0;
+}
+
+/* Bind (creating if needed) the render target for colour surface `va` at
+ * w x h, and mirror it into the s_fbo* globals. */
+static int ensure_fbo(uint32_t va, uint32_t w, uint32_t h)
+{
+    GlSurf *sf = NULL;
+    int i;
+
     if (!w || !h)
         return 0;
-    if (s_fbo && w == s_fbo_w && h == s_fbo_h)
+    /* Keyed by VA *and* size: a title renders into the same surface memory
+     * at a smaller clip (Hit & Run's 238x120 minimap pass mid-frame, on the
+     * 1280x480 frame surface's VA). Keying by VA alone recreated that
+     * surface's FBO at the small size here, destroying the scene drawn so
+     * far; the frame then came back at full size blank -- black gameplay
+     * with only the later HUD visible. Cutscenes, which skip the minimap
+     * pass, rendered fine. */
+    for (i = 0; i < s_surf_count; i++)
+        if (s_surfs[i].va == va && s_surfs[i].w == w && s_surfs[i].h == h) { sf = &s_surfs[i]; break; }
+    if (sf && sf->fbo && sf->w == w && sf->h == h) {
+        sf->used = ++s_surf_clock;
+        s_fbo = sf->fbo; s_fbo_tex = sf->tex; s_fbo_depth = sf->depth;
+        s_fbo_w = w; s_fbo_h = h; s_cur_surf_va = va;
         return 1;
-    if (s_fbo) {
-        glDeleteFramebuffers(1, &s_fbo);
-        glDeleteTextures(1, &s_fbo_tex);
-        glDeleteRenderbuffers(1, &s_fbo_depth);
-        s_fbo = s_fbo_tex = s_fbo_depth = 0;
     }
-    glGenTextures(1, &s_fbo_tex);
-    glBindTexture(GL_TEXTURE_2D, s_fbo_tex);
+    if (!sf) {
+        if (s_surf_count < 8) {
+            sf = &s_surfs[s_surf_count++];
+        } else {
+            sf = &s_surfs[0];
+            for (i = 1; i < 8; i++)
+                if (s_surfs[i].used < sf->used) sf = &s_surfs[i];
+        }
+        memset(sf, 0, sizeof *sf);
+        sf->va = va;
+    }
+    surf_delete(sf);
+    sf->w = w; sf->h = h; sf->used = ++s_surf_clock;
+    glGenTextures(1, &sf->tex);
+    glBindTexture(GL_TEXTURE_2D, sf->tex);
     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, (GLsizei)w, (GLsizei)h, 0,
                  GL_RGBA, GL_UNSIGNED_BYTE, NULL);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-    glGenRenderbuffers(1, &s_fbo_depth);
-    glBindRenderbuffer(GL_RENDERBUFFER, s_fbo_depth);
+    glGenRenderbuffers(1, &sf->depth);
+    glBindRenderbuffer(GL_RENDERBUFFER, sf->depth);
     glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8,
                           (GLsizei)w, (GLsizei)h);
-    glGenFramebuffers(1, &s_fbo);
-    glBindFramebuffer(GL_FRAMEBUFFER, s_fbo);
+    glGenFramebuffers(1, &sf->fbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, sf->fbo);
     glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
-                           GL_TEXTURE_2D, s_fbo_tex, 0);
+                           GL_TEXTURE_2D, sf->tex, 0);
     glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT,
-                              GL_RENDERBUFFER, s_fbo_depth);
+                              GL_RENDERBUFFER, sf->depth);
     if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
         fprintf(stderr, "  [GL] framebuffer incomplete\n");
         s_failed = 1;
         return 0;
     }
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
-    s_fbo_w = w;
-    s_fbo_h = h;
+    s_fbo = sf->fbo; s_fbo_tex = sf->tex; s_fbo_depth = sf->depth;
+    s_fbo_w = w; s_fbo_h = h; s_cur_surf_va = va;
     s_clear_depth_raw = 0;
     return 1;
+}
+
+/* The cached render target for guest VA `va` at w x h, or NULL. */
+static GlSurf *surf_find(uint32_t va, uint32_t w, uint32_t h)
+{
+    int i;
+    for (i = 0; i < s_surf_count; i++)
+        if (s_surfs[i].va == va && s_surfs[i].w == w && s_surfs[i].h == h
+            && s_surfs[i].tex)
+            return &s_surfs[i];
+    return NULL;
 }
 
 /* ── Texture cache ───────────────────────────────────────────────────── */
@@ -286,6 +353,116 @@ static size_t   s_tex_scratch_cap;
 static GLuint texture_for(const Nv2aTexture *t)
 {
     int i, slot = -1;
+    GlSurf *sf = surf_find(t->offset, t->width, t->height);
+
+    if (sf) {
+        /* The title samples a surface it rendered into: the pixels are in
+         * that surface's FBO texture, not in guest RAM (the back end never
+         * wrote them there). Dimensions must match the render target; a
+         * guest texture that merely shares the address at another size is
+         * decoded below as before. */
+        GLuint id = sf->tex;
+        uint32_t minf = (t->filter >> 16) & 0xFF;
+        if (sf->va == s_cur_surf_va && sf->w == s_fbo_w && sf->h == s_fbo_h) {
+            /* Sampling the surface being rendered into: copy it out first
+             * (a feedback loop is undefined behaviour in GL). */
+            if (s_copy_fbo && (s_copy_w != sf->w || s_copy_h != sf->h)) {
+                glDeleteFramebuffers(1, &s_copy_fbo);
+                glDeleteTextures(1, &s_copy_tex);
+                s_copy_fbo = s_copy_tex = 0;
+            }
+            if (!s_copy_fbo) {
+                glGenTextures(1, &s_copy_tex);
+                glBindTexture(GL_TEXTURE_2D, s_copy_tex);
+                glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, (GLsizei)sf->w,
+                             (GLsizei)sf->h, 0, GL_RGBA, GL_UNSIGNED_BYTE,
+                             NULL);
+                glGenFramebuffers(1, &s_copy_fbo);
+                glBindFramebuffer(GL_FRAMEBUFFER, s_copy_fbo);
+                glFramebufferTexture2D(GL_FRAMEBUFFER,
+                                       GL_COLOR_ATTACHMENT0,
+                                       GL_TEXTURE_2D, s_copy_tex, 0);
+                s_copy_w = sf->w; s_copy_h = sf->h;
+            }
+            glBindFramebuffer(GL_READ_FRAMEBUFFER, sf->fbo);
+            glBindFramebuffer(GL_DRAW_FRAMEBUFFER, s_copy_fbo);
+            glBlitFramebuffer(0, 0, (GLsizei)sf->w, (GLsizei)sf->h,
+                              0, 0, (GLsizei)sf->w, (GLsizei)sf->h,
+                              GL_COLOR_BUFFER_BIT, GL_NEAREST);
+            glBindFramebuffer(GL_FRAMEBUFFER, s_fbo);
+            id = s_copy_tex;
+        }
+        glBindTexture(GL_TEXTURE_2D, id);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S,
+                        t->addr_u == 1 ? GL_REPEAT :
+                        t->addr_u == 2 ? GL_MIRRORED_REPEAT : GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T,
+                        t->addr_v == 1 ? GL_REPEAT :
+                        t->addr_v == 2 ? GL_MIRRORED_REPEAT : GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER,
+                        minf == 0x2601 ? GL_LINEAR : GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER,
+                        minf == 0x2601 ? GL_LINEAR : GL_NEAREST);
+        if (getenv("RECOMP_GL_SURFACE_TEX"))
+            fprintf(stderr, "  [GL] surface-as-texture %08X (%ux%u)%s\n",
+                    sf->va, sf->w, sf->h,
+                    (sf->va == s_cur_surf_va && sf->w == s_fbo_w && sf->h == s_fbo_h) ? " (copied)" : "");
+        {
+            /* RECOMP_GL_SURF_DUMP=<prefix>: sample the surface texture's
+             * actual contents (mean brightness + periodic BMP), to tell
+             * "the surface was rendered black" from "the blit sampled
+             * black" when a frame comes out black. */
+            static const char *dp = (const char *)-1;
+            static unsigned hits;
+            if (dp == (const char *)-1)
+                dp = getenv("RECOMP_GL_SURF_DUMP");
+            if (dp && ++hits % 100 == 0) {
+                size_t n = (size_t)sf->w * sf->h, k;
+                uint8_t *px = (uint8_t *)malloc(n * 4);
+                if (px) {
+                    unsigned long long sum = 0;
+                    glBindTexture(GL_TEXTURE_2D, id);
+                    glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA,
+                                  GL_UNSIGNED_BYTE, px);
+                    for (k = 0; k < n; k++)
+                        sum += px[k * 4] + px[k * 4 + 1] + px[k * 4 + 2];
+                    fprintf(stderr, "  [GL] surftex %08X mean=%llu (of 765)\n",
+                            sf->va, n ? sum / n : 0);
+                    if (hits % 1000 == 0) {
+                        char path[512];
+                        snprintf(path, sizeof path, "%s_%08X_%u.bmp", dp,
+                                 sf->va, hits);
+                        FILE *f = fopen(path, "wb");
+                        if (f) {
+                            uint32_t y, x, row = sf->w * 3, pad = row & 3;
+                            uint8_t hdr[54] = {0};
+                            hdr[0] = 'B'; hdr[1] = 'M';
+                            *(uint32_t *)(hdr + 2) = 54 + (row + pad) * 0 +
+                                sf->h * (row + (pad ? 4 - pad : 0));
+                            *(uint32_t *)(hdr + 10) = 54;
+                            *(uint32_t *)(hdr + 14) = 40;
+                            *(int32_t *)(hdr + 18) = (int32_t)sf->w;
+                            *(int32_t *)(hdr + 22) = (int32_t)sf->h;
+                            *(uint16_t *)(hdr + 26) = 1;
+                            *(uint16_t *)(hdr + 28) = 24;
+                            fwrite(hdr, 1, 54, f);
+                            for (y = 0; y < sf->h; y++) {
+                                const uint8_t *r = px + (size_t)y * sf->w * 4;
+                                for (x = 0; x < sf->w; x++) {
+                                    uint8_t bgr[3] = { r[x*4+2], r[x*4+1], r[x*4] };
+                                    fwrite(bgr, 1, 3, f);
+                                }
+                                if (pad) { uint8_t z[3] = {0,0,0}; fwrite(z, 1, 4 - pad, f); }
+                            }
+                            fclose(f);
+                        }
+                    }
+                    free(px);
+                }
+            }
+        }
+        return id;
+    }
     uint32_t *argb;
     size_t texels = (size_t)t->width * t->height, k;
 
@@ -325,6 +502,17 @@ static GLuint texture_for(const Nv2aTexture *t)
     argb = (uint32_t *)s_tex_scratch;   /* filled, then converted in place */
     if (!nv2a_backend_decode_texture(t, argb))
         return 0;
+    if (getenv("RECOMP_GL_TEX_LOG")) {
+        unsigned long long sum = 0;
+        size_t k2;
+        for (k2 = 0; k2 < texels; k2++) {
+            uint32_t v = argb[k2];
+            sum += ((v >> 16) & 0xFF) + ((v >> 8) & 0xFF) + (v & 0xFF);
+        }
+        fprintf(stderr, "  [GL] upload %08X %ux%u fmt=%02X mean=%llu flip=%u\n",
+                t->offset, t->width, t->height, t->color,
+                texels ? sum / texels : 0, s_flip_no);
+    }
     for (k = texels; k-- > 0; ) {
         uint32_t v = argb[k];
         s_tex_scratch[k * 4 + 0] = (uint8_t)(v >> 16);
@@ -392,7 +580,7 @@ static void gl_clear(const Nv2aSurface *s, const Nv2aRenderState *rs,
 {
     GLbitfield bits = 0;
 
-    if (!init_context() || !ensure_fbo(s->width, s->height))
+    if (!init_context() || !ensure_fbo(s->color_va, s->width, s->height))
         return;
     glBindFramebuffer(GL_FRAMEBUFFER, s_fbo);
     glViewport(0, 0, (GLsizei)s->width, (GLsizei)s->height);
@@ -493,7 +681,7 @@ static void gl_draw(const Nv2aSurface *s, const Nv2aBatch *b)
     float zscale, zoff, zmax = 0.0f;
     uint32_t i;
 
-    if (!init_context() || !ensure_fbo(s->width, s->height))
+    if (!init_context() || !ensure_fbo(s->color_va, s->width, s->height))
         return;
     if (b->count < 3 || !b->vertices)
         return;
@@ -502,6 +690,37 @@ static void gl_draw(const Nv2aSurface *s, const Nv2aBatch *b)
 
     glBindFramebuffer(GL_FRAMEBUFFER, s_fbo);
     glViewport(0, 0, (GLsizei)s->width, (GLsizei)s->height);
+
+    {
+        /* RECOMP_GL_SKIP_FADE=1: drop fullscreen blended quads (the
+         * fade-from-black suspect) and log them, to tell a covering
+         * pass from a scene that never drew. Diagnostic only. */
+        static int skip_fade = -1;
+        if (skip_fade < 0)
+            skip_fade = getenv("RECOMP_GL_SKIP_FADE") != NULL;
+        if (skip_fade && r->blend_enable && !r->depth_test_enable) {
+            uint32_t j;
+            float lx = b->vertices[0].x, hx = lx, ly = b->vertices[0].y, hy = ly;
+            for (j = 1; j < b->count; j++) {
+                if (b->vertices[j].x < lx) lx = b->vertices[j].x;
+                if (b->vertices[j].x > hx) hx = b->vertices[j].x;
+                if (b->vertices[j].y < ly) ly = b->vertices[j].y;
+                if (b->vertices[j].y > hy) hy = b->vertices[j].y;
+            }
+            if (lx <= 0.0f && ly <= 0.0f && hx >= (float)s->width
+                && hy >= (float)s->height) {
+                fprintf(stderr, "  [GL] SKIP-FULLSCREEN n=%u surf=%08X"
+                        " %ux%u tex=%08X blend=%X/%X eq=%X diff0=%08X"
+                        " diff1=%08X uv0=(%g,%g)\n",
+                        b->count, s->color_va, s->width, s->height,
+                        b->texture ? b->texture->offset : 0,
+                        r->blend_src, r->blend_dst, r->blend_eq,
+                        b->vertices[0].diffuse, b->vertices[1].diffuse,
+                        b->vertices[0].u, b->vertices[0].v);
+                return;
+            }
+        }
+    }
 
     /* RECOMP_GL_TRACE=<frame>: the draws of one frame, with bounds and the
      * state that decides whether they can be seen. A white bar where glyphs
@@ -541,21 +760,27 @@ static void gl_draw(const Nv2aSurface *s, const Nv2aBatch *b)
     if (((s_trace_frame >= 0 && (int)s_flip_no == s_trace_frame)
             || (s_trace_from >= 0 && (int)s_flip_no >= s_trace_from
                 && s_trace_frames < 300))
-            && s_trace_draws < 400) {
+            && s_trace_draws < 1000000) {
         if (s_trace_from >= 0 && (int)s_flip_no >= s_trace_from
                 && s_trace_draws == 0)
             s_trace_frames++;
         float lo_x = b->vertices[0].x, hi_x = lo_x;
         float lo_y = b->vertices[0].y, hi_y = lo_y;
+        float lo_z = b->vertices[0].z, hi_z = lo_z;
         for (i = 1; i < b->count; i++) {
             float x = b->vertices[i].x, y = b->vertices[i].y;
             if (x < lo_x) lo_x = x; if (x > hi_x) hi_x = x;
             if (y < lo_y) lo_y = y; if (y > hi_y) hi_y = y;
+            if (b->vertices[i].z < lo_z) lo_z = b->vertices[i].z;
+            if (b->vertices[i].z > hi_z) hi_z = b->vertices[i].z;
         }
-        fprintf(stderr, "[GLTRACE] #%u n=%u xy=(%.0f,%.0f)-(%.0f,%.0f)"
+        fprintf(stderr, "[GLTRACE] flip=%u #%u n=%u xy=(%.0f,%.0f)-(%.0f,%.0f)"
+                " z=(%g,%g) surf=%ux%u"
                 " tex=%s %08X %ux%u fmt=%02X uv0=%.1f,%.1f blend=%u %X/%X"
-                " atest=%u/%u ztest=%u mask=%08X count=%u\n",
-                s_trace_draws, b->count, lo_x, lo_y, hi_x, hi_y,
+                " atest=%u/%u ztest=%u zfunc=%X zwrite=%u cull=%u/%X/%X sten=%u/%X/%u/%X"
+                " mask=%08X count=%u\n",
+                s_flip_no, s_trace_draws, b->count, lo_x, lo_y, hi_x, hi_y,
+                lo_z, hi_z, s->width, s->height,
                 b->texture ? "on" : "off",
                 b->texture ? b->texture->offset : 0,
                 b->texture ? b->texture->width : 0,
@@ -565,7 +790,10 @@ static void gl_draw(const Nv2aSurface *s, const Nv2aBatch *b)
                 b->texture ? b->vertices[0].v : 0.0f,
                 r->blend_enable, r->blend_src, r->blend_dst,
                 r->alpha_test_enable, r->alpha_ref,
-                r->depth_test_enable, r->color_mask, b->count);
+                r->depth_test_enable, r->depth_func, r->depth_write,
+                r->cull_enable, r->cull_face, r->front_face,
+                r->stencil_enable, r->stencil_func, r->stencil_ref, r->stencil_func_mask,
+                r->color_mask, b->count);
         s_trace_draws++;
     }
 
@@ -592,9 +820,27 @@ static void gl_draw(const Nv2aSurface *s, const Nv2aBatch *b)
     glUseProgram(s_prog);
     glUniform2f(s_u_size, (float)s->width, (float)s->height);
     glUniform2f(s_u_z, zscale, zoff);
+    {
+        /* RECOMP_GL_NO_<BLEND|DEPTH|STENCIL|ATEST|TEX>, RECOMP_GL_FORCE_WHITE:
+         * bisect a black frame between GL state, sampling and the diffuse
+         * the executor computed. */
+        static int no_blend = -1, no_depth, no_stencil, no_atest, no_tex;
+        if (no_blend < 0) {
+            no_blend   = getenv("RECOMP_GL_NO_BLEND") != NULL;
+            no_depth   = getenv("RECOMP_GL_NO_DEPTH") != NULL;
+            no_stencil = getenv("RECOMP_GL_NO_STENCIL") != NULL;
+            no_atest   = getenv("RECOMP_GL_NO_ATEST") != NULL;
+            no_tex     = getenv("RECOMP_GL_NO_TEX") != NULL;
+            glUniform1f(s_u_force_white,
+                        getenv("RECOMP_GL_FORCE_WHITE") ? 1.0f : 0.0f);
+            glUniform1f(s_u_force_uv,
+                        getenv("RECOMP_GL_FORCE_UV") ? 1.0f : 0.0f);
+        }
+        (void)no_blend; (void)no_depth; (void)no_stencil; (void)no_atest; (void)no_tex;
+    }
 
     /* Blend. NV2A's factors are GL enumerants, and so are the equations. */
-    if (r->blend_enable) {
+    if (r->blend_enable && !getenv("RECOMP_GL_NO_BLEND")) {
         glEnable(GL_BLEND);
         glBlendFunc(blend_factor(r->blend_src), blend_factor(r->blend_dst));
         switch (r->blend_eq) {
@@ -610,11 +856,12 @@ static void gl_draw(const Nv2aSurface *s, const Nv2aBatch *b)
     }
 
     /* Alpha test, moved into the fragment shader: core profile has none. */
-    glUniform1i(s_u_alpha_test, r->alpha_test_enable ? 1 : 0);
+    glUniform1i(s_u_alpha_test,
+                (r->alpha_test_enable && !getenv("RECOMP_GL_NO_ATEST")) ? 1 : 0);
     glUniform1f(s_u_alpha_ref, (float)(r->alpha_ref & 0xFF) / 255.0f);
 
     /* Depth. */
-    if (r->depth_test_enable) {
+    if (r->depth_test_enable && !getenv("RECOMP_GL_NO_DEPTH")) {
         glEnable(GL_DEPTH_TEST);
         glDepthFunc(compare_func(r->depth_func));
     } else {
@@ -624,7 +871,7 @@ static void gl_draw(const Nv2aSurface *s, const Nv2aBatch *b)
 
     /* Stencil. A title that marks pixels in one pass and confines the next
      * to them depends on this surviving between draws. */
-    if (r->stencil_enable) {
+    if (r->stencil_enable && !getenv("RECOMP_GL_NO_STENCIL")) {
         glEnable(GL_STENCIL_TEST);
         glStencilFunc(compare_func(r->stencil_func),
                       (GLint)(r->stencil_ref & 0xFF),
@@ -656,8 +903,31 @@ static void gl_draw(const Nv2aSurface *s, const Nv2aBatch *b)
     }
 
     /* Texture stage 0. */
-    if (b->texture) {
+    if (b->texture && !getenv("RECOMP_GL_NO_TEX")) {
         GLuint id = texture_for(b->texture);
+        {
+            static const char *watch = (const char *)-1;
+            if (watch == (const char *)-1)
+                watch = getenv("RECOMP_GL_WATCH_TEX");
+            if (watch && id && (uint32_t)strtoul(watch, NULL, 16) == b->texture->offset) {
+                static unsigned shown;
+                if (shown++ < 100000) {
+                    uint8_t *px = (uint8_t *)malloc((size_t)b->texture->width * b->texture->height * 4);
+                    unsigned long long sum = 0; size_t k3, n3 = (size_t)b->texture->width * b->texture->height;
+                    glBindTexture(GL_TEXTURE_2D, id);
+                    if (px) {
+                        glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_UNSIGNED_BYTE, px);
+                        for (k3 = 0; k3 < n3; k3++) sum += px[k3*4] + px[k3*4+1] + px[k3*4+2];
+                        free(px);
+                    }
+                    fprintf(stderr, "  [GL] WATCH %08X id=%u %ux%u fmt=%02X uv0=(%g,%g) addr=%u/%u texmean=%llu flip=%u\n",
+                            b->texture->offset, id, b->texture->width, b->texture->height,
+                            b->texture->color, b->vertices[0].u, b->vertices[0].v,
+                            b->texture->addr_u, b->texture->addr_v,
+                            n3 ? sum / n3 : 0, s_flip_no);
+                }
+            }
+        }
         if (id) {
             glActiveTexture(GL_TEXTURE0);
             glBindTexture(GL_TEXTURE_2D, id);
@@ -678,6 +948,79 @@ static void gl_draw(const Nv2aSurface *s, const Nv2aBatch *b)
                  (GLsizeiptr)b->count * (GLsizeiptr)sizeof(Nv2aVertex),
                  b->vertices, GL_STREAM_DRAW);
     glDrawArrays(GL_TRIANGLES, 0, (GLsizei)b->count);
+    {
+        /* RECOMP_GL_MIDDUMP=<draw indices csv>:<flip>: dump the target
+         * surface right after those draws of one flip, to find where in
+         * the frame it goes black. */
+        static const char *md = (const char *)-1;
+        static unsigned draw_no;
+        static unsigned last_flip = 0xFFFFFFFFu;
+        if (md == (const char *)-1)
+            md = getenv("RECOMP_GL_MIDDUMP");
+        if (s_flip_no != last_flip) { last_flip = s_flip_no; draw_no = 0; }
+        draw_no++;
+        if (md) {
+            char buf[256];
+            unsigned want_flip;
+            strncpy(buf, md, sizeof buf - 1); buf[sizeof buf - 1] = 0;
+            {
+                char *colon = strrchr(buf, ':');
+                int is_want = 0;
+                if (colon) {
+                    want_flip = (unsigned)strtoul(colon + 1, NULL, 10);
+                    *colon = 0;
+                    if (s_flip_no == want_flip) {
+                        char *tok = strtok(buf, ",");
+                        while (tok) {
+                            if ((unsigned)atoi(tok) == draw_no) is_want = 1;
+                            tok = strtok(NULL, ",");
+                        }
+                    }
+                }
+                if (is_want) {
+                    size_t need = (size_t)s->width * s->height * 4, kk;
+                    uint8_t *px = (uint8_t *)malloc(need);
+                    if (px) {
+                        char path[512];
+                        FILE *f;
+                        glFinish();
+                        glBindFramebuffer(GL_FRAMEBUFFER, s_fbo);
+                        glPixelStorei(GL_PACK_ALIGNMENT, 1);
+                        glReadPixels(0, 0, (GLsizei)s->width, (GLsizei)s->height,
+                                     GL_RGBA, GL_UNSIGNED_BYTE, px);
+                        snprintf(path, sizeof path, "/tmp/hr-investigate/mid_%u_%03u.bmp",
+                                 s_flip_no, draw_no);
+                        f = fopen(path, "wb");
+                        if (f) {
+                            uint32_t y, x, rowpx = s->width * 3, pad = rowpx & 3;
+                            uint8_t hdr[54] = {0};
+                            hdr[0] = 'B'; hdr[1] = 'M';
+                            *(uint32_t *)(hdr + 2) = 54 + s->height * (rowpx + (pad ? 4 - pad : 0));
+                            *(uint32_t *)(hdr + 10) = 54;
+                            *(uint32_t *)(hdr + 14) = 40;
+                            *(int32_t *)(hdr + 18) = (int32_t)s->width;
+                            *(int32_t *)(hdr + 22) = (int32_t)s->height;
+                            *(uint16_t *)(hdr + 26) = 1;
+                            *(uint16_t *)(hdr + 28) = 24;
+                            fwrite(hdr, 1, 54, f);
+                            for (y = 0; y < s->height; y++) {
+                                const uint8_t *r = px + (size_t)y * s->width * 4;
+                                for (x = 0; x < s->width; x++) {
+                                    uint8_t bgr[3] = { r[x*4+2], r[x*4+1], r[x*4] };
+                                    fwrite(bgr, 1, 3, f);
+                                }
+                                if (pad) { uint8_t z[3] = {0,0,0}; fwrite(z, 1, 4 - pad, f); }
+                            }
+                            fclose(f);
+                            fprintf(stderr, "  [GL] middump %s after draw %u flip %u\n", path, draw_no, s_flip_no);
+                        }
+                        free(px);
+                        (void)kk;
+                    }
+                }
+            }
+        }
+    }
     glBindVertexArray(0);
 }
 
