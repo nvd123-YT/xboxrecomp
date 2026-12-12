@@ -871,6 +871,34 @@ int nv2a_backend_decode_texture(const Nv2aTexture *tex, uint32_t *argb_out)
     return ok;
 }
 
+uint64_t nv2a_backend_texture_hash(const Nv2aTexture *tex)
+{
+    const uint8_t *mem = (const uint8_t *)xbox_GetMemoryOffset();
+    uint64_t h = 1469598103934665603ULL;
+    size_t span, i;
+
+    if (!mem || !tex || !tex->width || !tex->height)
+        return h;
+    /* Bytes the sampler can touch: pitch*height for linear formats, the
+     * whole texel array at the widest texel size for swizzled/DXT. */
+    span = tex->pitch ? (size_t)tex->pitch * tex->height
+                      : (size_t)tex->width * tex->height * 4u;
+    if (span > (64u << 20))
+        span = 64u << 20;
+    for (i = 0; i < span; i++) {
+        h ^= mem[tex->offset + i];
+        h *= 1099511628211ULL;
+    }
+    if (tex->palette) {
+        const uint8_t *clut = mem + tex->palette;
+        for (i = 0; i < 1024; i++) {
+            h ^= clut[i];
+            h *= 1099511628211ULL;
+        }
+    }
+    return h;
+}
+
 /* Swizzled colour surfaces (SURFACE_FORMAT type 2, log2 width/height in bits
  * 16-19/24-27): render-to-texture. The pixel at (x, y) lives at the same
  * Morton offset a swizzled texture of that size uses, so the texture sampler

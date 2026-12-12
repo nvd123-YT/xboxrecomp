@@ -118,6 +118,12 @@ void nv2a_backend_register_with_present_sync(const Nv2aBackend *backend,
  * Returns 0 if the format is not supported. */
 int nv2a_backend_decode_texture(const Nv2aTexture *tex, uint32_t *argb_out);
 
+/* FNV-1a fingerprint of a texture's guest bytes (plus its CLUT when it has
+ * one), for back ends that cache uploads: a title that rewrites a texture
+ * in place (a Bink frame buffer) keeps the same offset/size/format, so only
+ * the contents say the upload is stale. */
+uint64_t nv2a_backend_texture_hash(const Nv2aTexture *tex);
+
 /* Where BACK_END_WRITE_SEMAPHORE_RELEASE (0x1D70) values land: the guest VA
  * of the semaphore the title reads GPU progress from (for XDK D3D, the
  * pointer at device+0x30). The executor writes each release there once it

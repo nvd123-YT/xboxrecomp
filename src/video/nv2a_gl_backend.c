@@ -62,6 +62,8 @@ static uint32_t s_frame_w, s_frame_h;
 static uint32_t s_frame_lw, s_frame_lh;   /* logical (title) size */
 static unsigned s_flip_no;
 static int      s_trace_frame = -2;
+static int      s_trace_from = -1;
+static unsigned s_trace_frames;
 static unsigned s_trace_draws;
 
 static uint32_t s_clear_depth_raw;      /* for glClearDepth on the next clear */
@@ -268,6 +270,7 @@ typedef struct {
     uint32_t offset, color, width, height, pitch, levels, filter, palette;
     GLuint   id;
     uint32_t used;              /* frame counter for eviction */
+    uint64_t hash;              /* guest-bytes fingerprint at upload time */
 } GlTex;
 
 #define GL_TEX_MAX 256
@@ -290,8 +293,15 @@ static GLuint texture_for(const Nv2aTexture *t)
         if (e->offset == t->offset && e->color == t->color
          && e->width == t->width && e->height == t->height
          && e->pitch == t->pitch && e->palette == t->palette) {
-            e->used = s_frame;
-            return e->id;
+            /* Same descriptor, maybe new pixels: a title that streams
+             * frames through one texture (Bink) rewrites it in place, so
+             * the descriptor alone cannot say the upload is still valid. */
+            if (nv2a_backend_texture_hash(t) == e->hash) {
+                e->used = s_frame;
+                return e->id;
+            }
+            slot = i;   /* stale: re-decode into this slot below */
+            break;
         }
     }
 
@@ -317,27 +327,37 @@ static GLuint texture_for(const Nv2aTexture *t)
         s_tex_scratch[k * 4 + 3] = (uint8_t)(v >> 24);
     }
 
-    /* Evict the least recently used, or make a new entry. */
-    if (s_texture_count < GL_TEX_MAX) {
-        slot = s_texture_count++;
-    } else {
-        uint32_t oldest = 0xFFFFFFFFu;
-        for (i = 0; i < GL_TEX_MAX; i++) {
-            if (s_textures[i].used < oldest) {
-                oldest = s_textures[i].used;
-                slot = i;
+    /* Evict the least recently used, or make a new entry. A stale hit
+     * above already chose its slot; re-uploading into the existing GL
+     * texture replaces its contents. */
+    if (slot < 0) {
+        if (s_texture_count < GL_TEX_MAX) {
+            slot = s_texture_count++;
+        } else {
+            uint32_t oldest = 0xFFFFFFFFu;
+            for (i = 0; i < GL_TEX_MAX; i++) {
+                if (s_textures[i].used < oldest) {
+                    oldest = s_textures[i].used;
+                    slot = i;
+                }
             }
+            glDeleteTextures(1, &s_textures[slot].id);
         }
-        glDeleteTextures(1, &s_textures[slot].id);
     }
     {
         GlTex *e = &s_textures[slot];
+        int fresh = !(slot < s_texture_count && e->id != 0
+                      && e->offset == t->offset && e->color == t->color
+                      && e->width == t->width && e->height == t->height
+                      && e->pitch == t->pitch && e->palette == t->palette);
         e->offset = t->offset; e->color = t->color;
         e->width = t->width; e->height = t->height;
         e->pitch = t->pitch; e->levels = t->levels; e->filter = t->filter;
         e->palette = t->palette;
         e->used = s_frame;
-        glGenTextures(1, &e->id);
+        e->hash = nv2a_backend_texture_hash(t);
+        if (fresh)
+            glGenTextures(1, &e->id);
         glBindTexture(GL_TEXTURE_2D, e->id);
         glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
         glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, (GLsizei)t->width,
@@ -483,10 +503,17 @@ static void gl_draw(const Nv2aSurface *s, const Nv2aBatch *b)
      * UVs that never left a texel. */
     if (s_trace_frame == -2) {
         const char *t = getenv("RECOMP_GL_TRACE");
+        const char *f = getenv("RECOMP_GL_TRACE_FROM");
         s_trace_frame = t ? atoi(t) : -1;
+        s_trace_from = f ? atoi(f) : -1;
     }
-    if (s_trace_frame >= 0 && (int)s_flip_no == s_trace_frame
+    if (((s_trace_frame >= 0 && (int)s_flip_no == s_trace_frame)
+            || (s_trace_from >= 0 && (int)s_flip_no >= s_trace_from
+                && s_trace_frames < 3))
             && s_trace_draws < 400) {
+        if (s_trace_from >= 0 && (int)s_flip_no >= s_trace_from
+                && s_trace_draws == 0)
+            s_trace_frames++;
         float lo_x = b->vertices[0].x, hi_x = lo_x;
         float lo_y = b->vertices[0].y, hi_y = lo_y;
         for (i = 1; i < b->count; i++) {
@@ -630,6 +657,8 @@ static void gl_flip(void)
 
     if (!s_ready || !s_fbo)
         return;
+    s_frame++;  /* texture-cache LRU clock; was never advanced, so every
+                   entry looked equally old and eviction always took slot 0 */
     w = s_fbo_w;
     h = s_fbo_h;
     need = (size_t)w * h * 4;
