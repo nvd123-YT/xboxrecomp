@@ -1105,8 +1105,11 @@ static DWORD WINAPI ohci_thread(LPVOID unused)
         /* Operational is HCFS == 10b in bits 7:6. Interrupting a controller
          * the driver has not started yet is not a test of anything. */
         if ((control & 0xC0u) != 0x80u) {
-            if (++waited > 1500)              /* 30 s and it never started */
-                break;
+            /* Wait indefinitely: boot under host load can take well over
+             * 30 s to reach USB init, and giving up here meant the pad
+             * was never plugged in for the whole session (no RHSC, no
+             * enumeration, no RadGamePad connect, dead input). */
+            waited++;
             continue;
         }
         if (!(enable & INTR_MIE))
