@@ -26,6 +26,11 @@ else()
     find_package(SDL2 REQUIRED)
     target_sources(xbox_video PRIVATE fb_present_sdl.c)
     target_link_libraries(xbox_video PUBLIC SDL2::SDL2)
+    if(NOT APPLE)
+        # No GL back end yet on this host (CPU rasteriser); stub keeps
+        # xbox_Nv2aGlBackendInit defined for unconditional callers.
+        target_sources(xbox_video PRIVATE nv2a_gl_stub.c)
+    endif()
     if(APPLE)
         # A real GPU render back end for the pushbuffer executor: CGL context,
         # OpenGL 3.2 core, frames read back once per flip. See
