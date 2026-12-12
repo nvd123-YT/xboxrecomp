@@ -3806,8 +3806,8 @@ static void raster_batch_program(void)
                         at->size, at->stride, in[0], in[1], in[2], in[3]);
             }
             {
-                static const uint32_t cs[] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 58, 59, 96, 97, 112, 113, 114, 115};
-                for (i = 0; i < 24; i++) {
+                static const uint32_t cs[] = {58, 59, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119};
+                for (i = 0; i < 26; i++) {
                     const float *c = nv2a_vsh_constant(cs[i]);
                     fprintf(stderr, "[VTRACE]   c[%u] %g %g %g %g%c", cs[i],
                             c[0], c[1], c[2], c[3], 10);
@@ -3817,6 +3817,12 @@ static void raster_batch_program(void)
                 fprintf(stderr, "[VTRACE]   out%u pos %g %g %g %g\n", i,
                         s_xf[i].pos[0], s_xf[i].pos[1], s_xf[i].pos[2],
                         s_xf[i].pos[3]);
+            fprintf(stderr, "[VTRACE]   out0 d0 %g %g %g %g d1 %g %g %g %g fog %g tex0 %g %g %g %g batch %u\n",
+                    s_xf[0].d0[0], s_xf[0].d0[1], s_xf[0].d0[2], s_xf[0].d0[3],
+                    s_xf[0].d1[0], s_xf[0].d1[1], s_xf[0].d1[2], s_xf[0].d1[3],
+                    s_xf[0].fog[0], s_xf[0].tex[0][0], s_xf[0].tex[0][1],
+                    s_xf[0].tex[0][2], s_xf[0].tex[0][3],
+                    s_gpu.batches_program);
         }
     }
     for (i = 0; i < NV2A_VSH_INPUTS; i++) {
