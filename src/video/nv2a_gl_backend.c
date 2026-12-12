@@ -63,6 +63,7 @@ static uint32_t s_frame_lw, s_frame_lh;   /* logical (title) size */
 static unsigned s_flip_no;
 static int      s_trace_frame = -2;
 static int      s_trace_from = -1;
+static int      s_trace_new_after = -1;
 static unsigned s_trace_frames;
 static unsigned s_trace_draws;
 
@@ -509,12 +510,37 @@ static void gl_draw(const Nv2aSurface *s, const Nv2aBatch *b)
     if (s_trace_frame == -2) {
         const char *t = getenv("RECOMP_GL_TRACE");
         const char *f = getenv("RECOMP_GL_TRACE_FROM");
+        const char *n = getenv("RECOMP_GL_TRACE_NEW");
         s_trace_frame = t ? atoi(t) : -1;
         s_trace_from = f ? atoi(f) : -1;
+        s_trace_new_after = n ? (int)strtoul(n, NULL, 0) : -1;
+    }
+    /* RECOMP_GL_TRACE_NEW=<flip>: also trace the first frames that bind a
+     * texture never seen before (a new screen's first frame, wherever in
+     * flip space the title's pacing puts it). */
+    {
+        static uint32_t seen[8192];
+        static unsigned nseen;
+        int fresh = 0;
+        if (s_trace_new_after >= 0 && b->texture && b->texture->offset) {
+            uint32_t off = b->texture->offset;
+            unsigned k;
+            for (k = 0; k < nseen; k++)
+                if (seen[k] == off)
+                    break;
+            if (k == nseen) {
+                fresh = 1;
+                if (nseen < 8192)
+                    seen[nseen++] = off;
+            }
+        }
+        if (fresh && (int)s_flip_no >= s_trace_new_after
+                && s_trace_frames < 30)
+            s_trace_from = (int)s_flip_no;   /* arm the range trace here */
     }
     if (((s_trace_frame >= 0 && (int)s_flip_no == s_trace_frame)
             || (s_trace_from >= 0 && (int)s_flip_no >= s_trace_from
-                && s_trace_frames < 3))
+                && s_trace_frames < 30))
             && s_trace_draws < 400) {
         if (s_trace_from >= 0 && (int)s_flip_no >= s_trace_from
                 && s_trace_draws == 0)

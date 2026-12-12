@@ -432,7 +432,7 @@ static void record_tex_reg(uint32_t method, uint32_t param)
  * which is enough to see that texturing works at all and not enough to answer
  * "is a font page ever bound". This is the same shape as the unhandled-method
  * table below it: a small set, ranked, printed with the rest of the report. */
-#define PB_EXEC_MAX_TEXTURES 64
+#define PB_EXEC_MAX_TEXTURES 1024
 typedef struct {
     uint32_t offset, color, width, height, batches;
 } PbTexUse;
