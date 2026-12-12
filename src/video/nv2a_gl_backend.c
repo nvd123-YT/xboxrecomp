@@ -535,12 +535,12 @@ static void gl_draw(const Nv2aSurface *s, const Nv2aBatch *b)
             }
         }
         if (fresh && (int)s_flip_no >= s_trace_new_after
-                && s_trace_frames < 30)
+                && s_trace_frames < 300)
             s_trace_from = (int)s_flip_no;   /* arm the range trace here */
     }
     if (((s_trace_frame >= 0 && (int)s_flip_no == s_trace_frame)
             || (s_trace_from >= 0 && (int)s_flip_no >= s_trace_from
-                && s_trace_frames < 30))
+                && s_trace_frames < 300))
             && s_trace_draws < 400) {
         if (s_trace_from >= 0 && (int)s_flip_no >= s_trace_from
                 && s_trace_draws == 0)
