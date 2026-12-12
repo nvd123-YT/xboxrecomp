@@ -109,8 +109,23 @@ int xa2_init(void)
     want.callback = NULL;                       /* push: SDL_QueueAudio */
 
     /* No format changes allowed: the mixer's 48 kHz s16 stereo is what the
-     * queue takes, and SDL converts for the device if it has to. */
+     * queue takes, and SDL converts for the device if it has to.
+     *
+     * Retry: CoreAudio's AudioQueueStart fails transiently (-66681) when
+     * the output device is busy or still settling (other audio apps,
+     * display changes), and a single attempt at process start made the
+     * whole session silent with only the waveOut fallback (also dead on
+     * POSIX) behind it. */
     g_dev = SDL_OpenAudioDevice(NULL, 0, &want, &have, 0);
+    {
+        int attempt;
+        for (attempt = 1; g_dev == 0 && attempt <= 10; attempt++) {
+            fprintf(stderr, "[SDL2] SDL_OpenAudioDevice failed (attempt %d): %s\n",
+                    attempt, SDL_GetError());
+            SDL_Delay(250);
+            g_dev = SDL_OpenAudioDevice(NULL, 0, &want, &have, 0);
+        }
+    }
     if (g_dev == 0) {
         fprintf(stderr, "[SDL2] SDL_OpenAudioDevice failed: %s\n", SDL_GetError());
         if (g_audio_opened) { SDL_QuitSubSystem(SDL_INIT_AUDIO); g_audio_opened = 0; }
