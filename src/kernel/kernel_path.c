@@ -645,6 +645,36 @@ translate:
             swprintf_s(host_path_buf, buf_size, L"%s\\%s", base_dir, remainder_wide);
         }
 
+        /* Mod overlay (RECOMP_MOD_DIRS, semicolon-separated), mirroring
+         * the POSIX backend: a game file present in a mod dir shadows
+         * the game's copy. */
+        if (base_dir == s_game_dir && remainder_wide[0]) {
+            static char mod_dirs[4096];
+            static int mod_loaded = -1;
+            if (mod_loaded < 0) {
+                const char *e = getenv("RECOMP_MOD_DIRS");
+                snprintf(mod_dirs, sizeof mod_dirs, "%s", e ? e : "");
+                mod_loaded = 1;
+            }
+            if (mod_dirs[0]) {
+                char dirs[4096];
+                char *save = NULL, *tok;
+                snprintf(dirs, sizeof dirs, "%s", mod_dirs);
+                for (tok = strtok_s(dirs, ";", &save); tok; tok = strtok_s(NULL, ";", &save)) {
+                    WCHAR cand[MAX_PATH];
+                    WCHAR tok_w[MAX_PATH];
+                    if (!*tok)
+                        continue;
+                    MultiByteToWideChar(CP_ACP, 0, tok, -1, tok_w, MAX_PATH);
+                    swprintf_s(cand, MAX_PATH, L"%s\\%s", tok_w, remainder_wide);
+                    if (GetFileAttributesW(cand) != INVALID_FILE_ATTRIBUTES) {
+                        wcsncpy_s(host_path_buf, buf_size, cand, _TRUNCATE);
+                        break;
+                    }
+                }
+            }
+        }
+
         /* An empty remainder means the title opened the device itself, so
          * the join above leaves a trailing separator -- which CreateFileW
          * rejects even with FILE_FLAG_BACKUP_SEMANTICS, turning an existing
@@ -963,6 +993,38 @@ translate:
                 host_path_buf[--n] = '\0';
         }
         fold_case(host_path_buf, strlen(base_dir));
+
+        /* Mod overlay: RECOMP_MOD_DIRS (colon-separated host dirs, in
+         * priority order). A game file present in a mod dir shadows the
+         * game's own copy -- the mod is the same relative path under the
+         * mod dir. Reads only in spirit: substitution happens whenever
+         * the file exists there, so treat mod trees as read-only. */
+        if (base_dir == s_game_dir && remainder_posix[0]) {
+            static char mod_dirs[4096];
+            static int mod_loaded = -1;
+            if (mod_loaded < 0) {
+                const char *e = getenv("RECOMP_MOD_DIRS");
+                snprintf(mod_dirs, sizeof mod_dirs, "%s", e ? e : "");
+                mod_loaded = 1;
+            }
+            if (mod_dirs[0]) {
+                char dirs[4096];
+                char *save = NULL, *tok;
+                snprintf(dirs, sizeof dirs, "%s", mod_dirs);
+                for (tok = strtok_r(dirs, ":", &save); tok; tok = strtok_r(NULL, ":", &save)) {
+                    char cand[MAX_PATH];
+                    struct stat st;
+                    if (!*tok)
+                        continue;
+                    snprintf(cand, sizeof cand, "%s/%s", tok, remainder_posix);
+                    if (stat(cand, &st) == 0 && S_ISREG(st.st_mode)) {
+                        snprintf(host_path_buf, buf_size, "%s", cand);
+                        XBOX_TRACE(XBOX_LOG_PATH, "mod: %s -> %s", xbox_path, host_path_buf);
+                        break;
+                    }
+                }
+            }
+        }
 
         XBOX_TRACE(XBOX_LOG_PATH, "%s -> %s", xbox_path, host_path_buf);
         /* As the Win32 backend does: the bridge reads back the host path
