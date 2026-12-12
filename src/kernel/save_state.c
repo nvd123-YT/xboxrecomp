@@ -38,7 +38,7 @@ typedef struct {
 #define MAX_THREAD_SLOTS 64
 static ThreadSlot g_slots[MAX_THREAD_SLOTS];
 static volatile LONG g_next_slot;
-static __thread int s_my_slot = -1;
+static RECOMP_TLS int s_my_slot = -1;
 
 extern RECOMP_TLS uint32_t g_eax, g_ecx, g_edx, g_esp;
 extern RECOMP_TLS uint32_t g_ebx, g_esi, g_edi, g_ebp, g_fs_base;
