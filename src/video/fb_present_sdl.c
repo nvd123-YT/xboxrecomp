@@ -936,7 +936,7 @@ static int menu_key(const SDL_Event *ev)
         case 0:
             s_set_scale += d;
             if (s_set_scale < 1) s_set_scale = 1;
-            if (s_set_scale > 4) s_set_scale = 4;
+            if (s_set_scale > 12) s_set_scale = 12;
             s_set_apply = 1;
             break;
         case 1: s_set_fullscreen = !s_set_fullscreen; s_set_apply = 1; break;
@@ -946,7 +946,7 @@ static int menu_key(const SDL_Event *ev)
     } else if (k == SDLK_RETURN || k == SDLK_KP_ENTER || k == SDLK_SPACE) {
         switch (s_menu_sel) {
         case 0: case 1: case 2:
-            if (s_menu_sel == 0) { s_set_scale = s_set_scale % 4 + 1; s_set_apply = 1; }
+            if (s_menu_sel == 0) { s_set_scale = s_set_scale % 12 + 1; s_set_apply = 1; }
             else if (s_menu_sel == 1) { s_set_fullscreen = !s_set_fullscreen; s_set_apply = 1; }
             else { s_set_vsync = !s_set_vsync; s_set_apply = 1; }
             break;
@@ -1043,11 +1043,25 @@ int xbox_HostWindowMain(int (*guest_main)(void))
     s_set_vsync = vsync;
     e = getenv("RECOMP_WINDOW_SCALE");
     scale = e ? atoi(e) : 2;
-    if (scale < 1 || scale > 4)
+    if (scale < 1 || scale > 12)
         scale = 2;
     s_set_scale = scale;
 
-    SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "nearest");
+    /* RECOMP_WINDOW_W/H: explicit window size in pixels (up to 8K and
+     * beyond), overriding the integer scale. The renderer keeps the
+     * 640x480 logical size, so SDL scales the frame to fit. */
+    {
+        const char *ew = getenv("RECOMP_WINDOW_W"), *eh = getenv("RECOMP_WINDOW_H");
+        if (ew && eh) {
+            int ww = atoi(ew), hh = atoi(eh);
+            if (ww >= 320 && hh >= 240) {
+                s_set_scale = 0;    /* explicit size: no integer scale */
+                (void)ww; (void)hh;
+            }
+        }
+    }
+    SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY,
+                env_on("RECOMP_SCALE_LINEAR") ? "linear" : "nearest");
     if (SDL_Init(FBWIN_SDL_SUBSYSTEMS) != 0) {
         fprintf(stderr, "  [FBWIN] SDL video unavailable (%s); running headless\n",
                 SDL_GetError());
@@ -1058,9 +1072,13 @@ int xbox_HostWindowMain(int (*guest_main)(void))
     if (env_on("RECOMP_FULLSCREEN"))
         window_flags |= SDL_WINDOW_FULLSCREEN_DESKTOP;
 
-    win = SDL_CreateWindow(s_title, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
-                           (int)FB_W * scale, (int)FB_H * scale,
-                           window_flags);
+    {
+        const char *ew = getenv("RECOMP_WINDOW_W"), *eh = getenv("RECOMP_WINDOW_H");
+        int ww = (ew && eh) ? atoi(ew) : 0, hh = (ew && eh) ? atoi(eh) : 0;
+        if (ww < 320 || hh < 240) { ww = (int)FB_W * scale; hh = (int)FB_H * scale; }
+        win = SDL_CreateWindow(s_title, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
+                               ww, hh, window_flags);
+    }
     ren = win ? SDL_CreateRenderer(win, -1,
                                    vsync ? SDL_RENDERER_PRESENTVSYNC : 0)
               : NULL;

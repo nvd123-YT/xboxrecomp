@@ -3311,9 +3311,24 @@ static void kernel_gpu_trap_tick(void)
  * edge, 0 when vblanks are off. */
 #define VBLANK_RESTART_NS 100000000ull
 
+/* RECOMP_VBLANK_HZ=<n>: paced vblank rate (default 60, the NTSC rate the
+ * schedule was built for). The launcher's FPS options set it (30/60/...);
+ * 0 keeps the default. Only the paced schedule reads it. */
+static uint32_t vblank_hz(void)
+{
+    static uint32_t hz = 0;
+    if (!hz) {
+        const char *e = getenv("RECOMP_VBLANK_HZ");
+        hz = e ? (uint32_t)atoi(e) : 60u;
+        if (!hz)
+            hz = 60u;
+    }
+    return hz;
+}
+
 static uint64_t vblank_due(uint64_t t0_ns, uint64_t n)
 {
-    return t0_ns + n * 1000000000ull / 60u;
+    return t0_ns + n * 1000000000ull / vblank_hz();
 }
 
 static int kernel_vblank_tick_ns(uint64_t now_ns, uint64_t *next_due_ns)
