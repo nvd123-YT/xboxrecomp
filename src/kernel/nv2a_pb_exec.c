@@ -880,9 +880,19 @@ uint64_t nv2a_backend_texture_hash(const Nv2aTexture *tex)
     if (!mem || !tex || !tex->width || !tex->height)
         return h;
     /* Bytes the sampler can touch: pitch*height for linear formats, the
-     * whole texel array at the widest texel size for swizzled/DXT. */
-    span = tex->pitch ? (size_t)tex->pitch * tex->height
-                      : (size_t)tex->width * tex->height * 4u;
+     * whole texel array at the widest texel size for swizzled/DXT.
+     * DXT gets its exact block span: hashing w*h*4 over a DXT1 texture
+     * (w*h/2 of real data) reads into neighbouring allocations, whose
+     * churn changed the fingerprint every few flips and forced a
+     * re-upload of every scene texture several times a second. */
+    {
+        uint32_t bb = d3d8_format_dxt_block_bytes(tex->color);
+        if (bb)
+            span = (size_t)((tex->width + 3) / 4) * ((tex->height + 3) / 4) * bb;
+        else
+            span = tex->pitch ? (size_t)tex->pitch * tex->height
+                              : (size_t)tex->width * tex->height * 4u;
+    }
     if (span > (64u << 20))
         span = 64u << 20;
     {
