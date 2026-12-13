@@ -103,6 +103,8 @@ static size_t   s_readback_cap;
 static uint32_t s_frame_w, s_frame_h;
 static uint32_t s_frame_lw, s_frame_lh;   /* logical (title) size */
 static unsigned s_flip_no;
+static int s_seen_resume_title;    /* 80B37000 drawn this flip */
+static int s_was_resume_title;     /* ...and last flip (screen tag) */
 static int      s_trace_frame = -2;
 static int      s_trace_from = -1;
 static int      s_trace_new_after = -1;
@@ -812,7 +814,7 @@ static void gl_clear(const Nv2aSurface *s, const Nv2aRenderState *rs,
         static unsigned clogged;
         if (cl == (const char *)-1)
             cl = getenv("RECOMP_GL_CLEAR_LOG");
-        if (cl && s_flip_no > 4000 && clogged++ < 4000)
+        if (cl && argb == 0xFF80FFFFu && clogged++ < 4000)
             fprintf(stderr, "  [GLCLEAR] flip=%u va=%08X surf=%ux%u rect=%u,%u %ux%u flags=%X argb=%08X\n",
                     s_flip_no, s->color_va, s->width, s->height,
                     s->clear_x, s->clear_y,
@@ -1059,12 +1061,12 @@ static void gl_draw(const Nv2aSurface *s, const Nv2aBatch *b)
             if (b->vertices[i].rhw > hi_rhw) hi_rhw = b->vertices[i].rhw;
         }
         fprintf(stderr, "[GLTRACE] flip=%u #%u n=%u xy=(%.0f,%.0f)-(%.0f,%.0f)"
-                " z=(%g,%g) rhw=(%g,%g) surf=%ux%u"
+                " z=(%g,%g) rhw=(%g,%g) surf=%08X %ux%u"
                 " tex=%s %08X %ux%u fmt=%02X filt=%08X aniso=%u lod=%u/%u uv0=%.1f,%.1f blend=%u %X/%X"
                 " atest=%u/%u ztest=%u zfunc=%X zwrite=%u cull=%u/%X/%X sten=%u/%X/%u/%X"
-                " mask=%08X zp=%u count=%u\n",
+                " mask=%08X zp=%u diff0=%08X diff1=%08X diff3=%08X diff5=%08X count=%u\n",
                 s_flip_no, s_trace_draws, b->count, lo_x, lo_y, hi_x, hi_y,
-                lo_z, hi_z, lo_rhw, hi_rhw, s->width, s->height,
+                lo_z, hi_z, lo_rhw, hi_rhw, s->color_va, s->width, s->height,
                 b->texture ? "on" : "off",
                 b->texture ? b->texture->offset : 0,
                 b->texture ? b->texture->width : 0,
@@ -1081,7 +1083,10 @@ static void gl_draw(const Nv2aSurface *s, const Nv2aBatch *b)
                 r->depth_test_enable, r->depth_func, r->depth_write,
                 r->cull_enable, r->cull_face, r->front_face,
                 r->stencil_enable, r->stencil_func, r->stencil_ref, r->stencil_func_mask,
-                r->color_mask, r->z_perspective, b->count);
+                r->color_mask, r->z_perspective, b->vertices[0].diffuse,
+                b->count > 1 ? b->vertices[1].diffuse : 0,
+                b->count > 3 ? b->vertices[3].diffuse : 0,
+                b->count > 5 ? b->vertices[5].diffuse : 0, b->count);
         s_trace_draws++;
     }
     }
@@ -1347,14 +1352,28 @@ static void gl_draw(const Nv2aSurface *s, const Nv2aBatch *b)
             mp2 = getenv("RECOMP_GL_MID_PANEL");
         if (b->texture && b->texture->offset == 0x8118A000)
             panel_flip = s_flip_no;
-        if (b->texture && b->texture->offset == 0x80B37000)
+        if (b->texture && b->texture->offset == 0x80B37000) {
             title_flip = s_flip_no;
+            s_seen_resume_title = 1;
+        }
         if (mp2 && !pdone && panel_flip == s_flip_no
             && title_flip == s_flip_no && b->texture
             && b->texture->offset == 0x804C8000 && s->width == 1280) {
             pdone = 1;
             dump_fbo_file(s_fbo, s_fbo_w, s_fbo_h,
                           "/tmp/hr-investigate/pre_additive.bmp");
+        }
+        {
+            /* Also dump once just before the first panel-tile draw of
+             * a flip (post-blit, pre-tiles state). */
+            static int tdone;
+            if (mp2 && !tdone && b->texture
+                && b->texture->offset == 0x8118A000 && s_flip_no > 4000
+                && s->width == 1280) {
+                tdone = 1;
+                dump_fbo_file(s_fbo, s_fbo_w, s_fbo_h,
+                              "/tmp/hr-investigate/pre_tiles.bmp");
+            }
         }
     }
     glDrawArrays(GL_TRIANGLES, 0, (GLsizei)b->count);
@@ -1365,24 +1384,40 @@ static void gl_draw(const Nv2aSurface *s, const Nv2aBatch *b)
         static const char *md = (const char *)-1;
         static unsigned draw_no;
         static unsigned last_flip = 0xFFFFFFFFu;
+        static unsigned title_seen_flip;
+        static unsigned char dumped_once[1024];
         if (md == (const char *)-1)
             md = getenv("RECOMP_GL_MIDDUMP");
         if (s_flip_no != last_flip) { last_flip = s_flip_no; draw_no = 0; }
         draw_no++;
+        if (b->texture && b->texture->offset == 0x80B37000)
+            title_seen_flip = s_flip_no;
         if (md) {
             char buf[256];
-            unsigned want_flip;
+            unsigned want_flip, want_flip_end;
             strncpy(buf, md, sizeof buf - 1); buf[sizeof buf - 1] = 0;
             {
                 char *colon = strrchr(buf, ':');
                 int is_want = 0;
                 if (colon) {
+                    char *dash;
                     want_flip = (unsigned)strtoul(colon + 1, NULL, 10);
+                    dash = strchr(colon + 1, '-');
+                    want_flip_end = dash ? (unsigned)strtoul(dash + 1, NULL, 10)
+                                         : want_flip;
                     *colon = 0;
-                    if (s_flip_no == want_flip) {
+                    /* Gate: previous flip drew the RESUME title texture
+                     * (steady RESUME/NEW GAME), so ranges survive the
+                     * flip-count drift of replay/live navigation. */
+                    if (s_flip_no >= want_flip && s_flip_no <= want_flip_end
+                        && title_seen_flip == s_flip_no - 1) {
                         char *tok = strtok(buf, ",");
                         while (tok) {
-                            if ((unsigned)atoi(tok) == draw_no) is_want = 1;
+                            unsigned dn = (unsigned)atoi(tok);
+                            if (dn == draw_no && dn < 1024 && !dumped_once[dn]) {
+                                is_want = 1;
+                                dumped_once[dn] = 1;
+                            }
                             tok = strtok(NULL, ",");
                         }
                     }
@@ -1582,6 +1617,12 @@ static void gl_flip(void)
 
     xbox_FramebufferWindowPresentRGBA(s_readback, w, h,
                                       s_frame_lw, s_frame_lh);
+    if (s_seen_resume_title && !s_was_resume_title)
+        fprintf(stderr, "  [SCREEN] RESUME-GAME from flip %u\n", s_flip_no);
+    else if (!s_seen_resume_title && s_was_resume_title)
+        fprintf(stderr, "  [SCREEN] RESUME-GAME end flip %u\n", s_flip_no);
+    s_was_resume_title = s_seen_resume_title;
+    s_seen_resume_title = 0;
     s_flip_no++;
     s_trace_draws = 0;
 
