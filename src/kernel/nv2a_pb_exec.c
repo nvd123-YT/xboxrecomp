@@ -3576,7 +3576,23 @@ static int xf_clip_poly(const Nv2aVshOutput *in, int n, int pl,
             out[m++] = *p;
         if ((dp >= 0.0f) != (dq >= 0.0f)) {
             Nv2aVshOutput *v = &out[m++];
-            xf_lerp(p, q, dq / (dq - dp), dp / (dp - dq), v);
+            float sw = dq / (dq - dp), tw = dp / (dp - dq);
+            xf_lerp(p, q, sw, tw, v);
+            /* Perspective-correct the non-position fields at the clip
+             * point: hardware interpolates colours/UVs in clip space
+             * (field*w), so the clipped vertex must carry
+             * lerp(Fa*wa, Fb*wb) / w_clip, not the raw lerp. Raw lerp
+             * here smears textures on every triangle crossing the
+             * near plane -- the road under a chase camera warped
+             * constantly while cutscenes (few crossings) looked fine. */
+            if (v->pos[3] != 0.0f) {
+                float *po = (float *)v;
+                const float *pa = (const float *)p, *pb = (const float *)q;
+                size_t i, n = sizeof(Nv2aVshOutput) / sizeof(float);
+                float wa = p->pos[3], wb = q->pos[3], wc = v->pos[3];
+                for (i = 4; i < n; i++)
+                    po[i] = (pa[i] * wa * sw + pb[i] * wb * tw) / wc;
+            }
             /* Exactly on the plane: at w in the 1e4s the lerp's rounding is
              * bigger than NV_CLIP_W, and a w <= 0 divides to inf/NaN. */
             if (pl == 0)
