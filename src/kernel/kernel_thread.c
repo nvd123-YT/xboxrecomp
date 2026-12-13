@@ -12,6 +12,7 @@
  */
 
 #include "kernel.h"
+#include "save_state.h"
 #include "xbox_memory_layout.h"   /* XBOX_WORKER_STACK_* + worker-stack decls */
 #include <stdio.h>
 #include <stdlib.h>
@@ -34,6 +35,8 @@ static DWORD WINAPI xbox_thread_wrapper(LPVOID lpParameter)
 {
     XBOX_THREAD_START_INFO info = *(XBOX_THREAD_START_INFO*)lpParameter;
 
+    xbox_EmuRegisterThread("guest-worker");
+
     /* Free the start info before calling the routine - the routine may
      * never return (calling PsTerminateSystemThread instead) */
     HeapFree(GetProcessHeap(), 0, lpParameter);
@@ -42,6 +45,7 @@ static DWORD WINAPI xbox_thread_wrapper(LPVOID lpParameter)
         GetCurrentThreadId(), info.StartRoutine);
 
     info.StartRoutine(info.StartContext);
+    xbox_EmuUnregisterThread();
 
     xbox_log(XBOX_LOG_DEBUG, XBOX_LOG_THREAD, "Thread %u returned normally",
         GetCurrentThreadId());

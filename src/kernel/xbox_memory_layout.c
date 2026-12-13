@@ -1735,7 +1735,7 @@ int xbox_Nv2aPgraphWaitAck(uint32_t timeout_ms) { (void)timeout_ms; return 1; }
 static DWORD WINAPI nv2a_ack_thread(LPVOID param)
 {
     volatile uint32_t *regs = (volatile uint32_t *)param;
-    xbox_EmuRegisterThread();
+    xbox_EmuRegisterThread("ack");
     while (!InterlockedCompareExchange(&g_nv2a_ack_stop, 0, 0)) {
         xbox_EmuParkPoint();
         /* A flip held for its vblank (nv2a_flip_hold.h): this pass walks

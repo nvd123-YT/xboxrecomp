@@ -731,7 +731,7 @@ static DWORD WINAPI bridge_thread_main(LPVOID param)
     struct bridge_thread_start *s = (struct bridge_thread_start *)param;
     recomp_func_t fn = s->fn;
 
-    xbox_EmuRegisterThread();
+    xbox_EmuRegisterThread("guest-worker");
     uint32_t ctx1 = s->ctx1, ctx2 = s->ctx2;
 
     /* Own register set (RECOMP_TLS), own simulated stack -- and own TIB.
@@ -2961,14 +2961,19 @@ static DWORD WINAPI kernel_vblank_ack_thread(LPVOID unused)
     int r = XBOX_VBL_ACK_ON_TIME;
 
     (void)unused;
-    xbox_EmuRegisterThread();
+    xbox_EmuRegisterThread("vblank-ack");
     for (;;) {
         long late_ms;
 
         xbox_EmuParkPoint();
 
-        if (r != XBOX_VBL_ACK_REARMED)
-            WaitForSingleObject(g_vbl_ack_event, INFINITE);
+        if (r != XBOX_VBL_ACK_REARMED) {
+            /* Sliced so a snapshot can park this thread even when
+             * no vblank is being raised (logos, before D3D connects
+             * its ISR): the event may not signal for long stretches. */
+            while (WaitForSingleObject(g_vbl_ack_event, 5) == WAIT_TIMEOUT)
+                xbox_EmuParkPoint();
+        }
         r = xbox_VblankAckWait(
             &BRIDGE_MEM32(XBOX_NV2A_REG_BASE + NV2A_PCRTC_INTR_0),
             &BRIDGE_MEM32(XBOX_NV2A_REG_BASE + NV2A_PMC_INTR_0),
@@ -3816,6 +3821,7 @@ static void kernel_timer_loop_ns(void)
     uint64_t wait = 10 * ms;
 
     xbox_HostTimerThreadInit();
+    xbox_EmuRegisterThread("timer");
     for (;;) {
         uint64_t now, vbl_next, target;
 
@@ -3886,7 +3892,7 @@ static DWORD WINAPI kernel_timer_thread(LPVOID unused)
         /* Neither the 60 Hz vblank nor the gate: the 10 ms tick, the
          * vblank tick when RECOMP_VBLANK asks for it, DPCs before due
          * timers. */
-        xbox_EmuRegisterThread();
+        xbox_EmuRegisterThread("timer");
         for (;;) {
             long long timer_due;
             int ran;

@@ -1328,7 +1328,7 @@ static void *mcpx_apu_frame_thread(void *arg)
     ApuFrameGap gap = { 0 };
     qemu_mutex_lock(&d->lock);
 
-    xbox_EmuRegisterThread();
+    xbox_EmuRegisterThread("apu");
     while (!qatomic_read(&d->exiting)) {
         xbox_EmuParkPoint();
         if (d->pause_requested && !g_test_tone.active && !g_mixer_active_count) {

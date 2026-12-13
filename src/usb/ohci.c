@@ -1094,7 +1094,7 @@ static DWORD WINAPI ohci_thread(LPVOID unused)
         g_fs_base = tib;
     }
 
-    xbox_EmuRegisterThread();
+    xbox_EmuRegisterThread("ohci");
     for (;;) {
         OhciController *hc = &s_hc[s_device_hc];
 

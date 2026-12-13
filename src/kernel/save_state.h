@@ -20,7 +20,7 @@
 #define XBOX_SAVE_STATE_H
 
 /* Thread lifecycle: call at thread start (and ideally at exit). */
-void xbox_EmuRegisterThread(void);
+void xbox_EmuRegisterThread(const char *role);
 void xbox_EmuUnregisterThread(void);
 
 /* Park while a snapshot is being taken. Cheap no-op when running:

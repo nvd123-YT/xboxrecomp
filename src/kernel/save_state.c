@@ -16,6 +16,10 @@
 #endif
 
 #include "kernel.h"   /* Sleep/Interlocked* shims and types on POSIX */
+#ifndef _WIN32
+#include <pthread.h>
+#include <signal.h>
+#endif
 
 static volatile LONG g_paused;
 static volatile LONG g_registered;
@@ -29,6 +33,12 @@ static volatile LONG g_parked;
  * park point (a kernel-call boundary, where this is sound). */
 typedef struct {
     uint32_t tid;
+    const char *role;
+#ifndef _WIN32
+    pthread_t self;
+#endif
+    volatile LONG state;    /* 0 running, 1 counted as parked */
+    volatile LONG sig_parked;
     int valid;              /* regs[] holds a capture */
     int restore_pending;
     uint32_t regs[9];       /* eax ecx edx ebx esi edi esp ebp fs_base */
@@ -52,6 +62,9 @@ static ThreadSlot *my_slot(void)
         s_my_slot = (int)idx;
         memset(&g_slots[idx], 0, sizeof g_slots[idx]);
         g_slots[idx].tid = (uint32_t)GetCurrentThreadId();
+#ifndef _WIN32
+        g_slots[idx].self = pthread_self();
+#endif
     }
     return &g_slots[s_my_slot];
 }
@@ -71,14 +84,124 @@ static void apply_regs(const uint32_t r[9])
     g_esp = r[6]; g_ebp = r[7]; g_fs_base = r[8];
 }
 
-void xbox_EmuRegisterThread(void)
+#ifndef _WIN32
+/* Guest threads can exit via PsTerminateSystemThread without
+ * returning through their wrapper, leaving a stale slot whose
+ * thread will never park -- snapshots then refuse forever.
+ * A pthread-key destructor clears the slot on ANY exit path. */
+static pthread_key_t g_slot_key;
+static pthread_once_t g_slot_key_once = PTHREAD_ONCE_INIT;
+
+static void slot_destructor(void *p)
 {
-    (void)my_slot();
+    ThreadSlot *sl = (ThreadSlot *)p;
+    if (sl) {
+        sl->tid = 0;
+        sl->role = NULL;
+        sl->valid = 0;
+        sl->restore_pending = 0;
+        if (InterlockedDecrement(&g_registered) < 0)
+            InterlockedIncrement(&g_registered);
+    }
+}
+
+static void slot_key_init(void)
+{
+    pthread_key_create(&g_slot_key, slot_destructor);
+}
+#endif
+
+
+#ifndef _WIN32
+/* Signal parking for threads that never reach a cooperative park
+ * point (guest workers spinning in recompiled code on RAM flags).
+ * SIGUSR1 interrupts the thread wherever it is: the handler
+ * captures its TLS guest registers, counts it parked, and sleeps
+ * in sigsuspend until SIGUSR2 (or the pause flag clearing via a
+ * wakeup signal at release). On resume it applies staged register
+ * restores (load path) and returns via sigreturn, so guest code
+ * continues at the interrupted PC with restored registers + RAM:
+ * consistent, because the capture point and resume point are the
+ * same PC. Cooperative park points remain the fast path; signals
+ * only chase the threads that did not park on their own. */
+static void park_wake_handler(int sig) { (void)sig; }
+
+static void park_signal_handler(int sig)
+{
+    ThreadSlot *sl;
+    sigset_t mask;
+    (void)sig;
+    if (s_my_slot < 0)
+        return;
+    sl = &g_slots[s_my_slot];
+    if (InterlockedCompareExchange(&sl->state, 1, 0) != 0)
+        return;                     /* already counted (cooperative) */
+    capture_regs(sl);
+    sl->sig_parked = 1;
+    InterlockedIncrement(&g_parked);
+    sigemptyset(&mask);
+    sigaddset(&mask, SIGUSR1);      /* no re-entry while suspended */
+    while (g_paused)
+        sigsuspend(&mask);
+    if (sl->restore_pending) {
+        sl->restore_pending = 0;
+        apply_regs(sl->restore_regs);
+    }
+    sl->sig_parked = 0;
+    InterlockedExchange(&sl->state, 0);
+    InterlockedDecrement(&g_parked);
+}
+
+static void park_handlers_install(void)
+{
+    static volatile LONG done;
+    struct sigaction sa;
+    if (InterlockedExchange(&done, 1) == 1)
+        return;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = park_signal_handler;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = SA_RESTART;
+    sigaction(SIGUSR1, &sa, NULL);
+    sa.sa_handler = park_wake_handler;
+    sa.sa_flags = 0;
+    sigaction(SIGUSR2, &sa, NULL);
+}
+#endif /* !_WIN32 */
+
+void xbox_EmuRegisterThread(const char *role)
+{
+    ThreadSlot *sl;
+#ifndef _WIN32
+    pthread_once(&g_slot_key_once, slot_key_init);
+#endif
+#ifndef _WIN32
+    park_handlers_install();
+    {
+        /* Some host thread pools create threads with most signals
+         * blocked; the park signal must be deliverable. */
+        sigset_t set;
+        sigemptyset(&set);
+        sigaddset(&set, SIGUSR1);
+        sigaddset(&set, SIGUSR2);
+        pthread_sigmask(SIG_UNBLOCK, &set, NULL);
+    }
+#endif
+    sl = my_slot();
+    if (sl && !sl->role)
+        sl->role = role;
+#ifndef _WIN32
+    if (sl)
+        pthread_setspecific(g_slot_key, sl);
+#endif
     InterlockedIncrement(&g_registered);
 }
 
 void xbox_EmuUnregisterThread(void)
 {
+#ifndef _WIN32
+    pthread_setspecific(g_slot_key, NULL);   /* destructor must not double-count */
+#endif
     if (s_my_slot >= 0) {
         g_slots[s_my_slot].tid = 0;
         g_slots[s_my_slot].valid = 0;
@@ -95,18 +218,24 @@ int xbox_EmuPaused(void)
 void xbox_EmuParkPoint(void)
 {
     ThreadSlot *sl;
+    int counted = 0;
     if (!g_paused)
         return;
-    sl = my_slot();
-    if (sl)
+    sl = s_my_slot >= 0 ? &g_slots[s_my_slot] : NULL;
+    if (sl && InterlockedCompareExchange(&sl->state, 1, 0) == 0) {
         capture_regs(sl);
-    InterlockedIncrement(&g_parked);
+        InterlockedIncrement(&g_parked);
+        counted = 1;
+    }
     while (g_paused)
         Sleep(5);
-    InterlockedDecrement(&g_parked);
-    if (sl && sl->restore_pending) {
-        sl->restore_pending = 0;
-        apply_regs(sl->restore_regs);
+    if (counted) {
+        if (sl->restore_pending) {
+            sl->restore_pending = 0;
+            apply_regs(sl->restore_regs);
+        }
+        InterlockedExchange(&sl->state, 0);
+        InterlockedDecrement(&g_parked);
     }
 }
 
@@ -154,6 +283,21 @@ static LONG emu_park_all(void)
             }
         }
     }
+#ifndef _WIN32
+    if (g_parked < want) {
+        /* Chase the threads that never reach a cooperative park
+         * point (guest-code spinners) with SIGUSR1: their handler
+         * captures registers and sleeps until release. */
+        uint32_t i;
+        for (i = 0; i < MAX_THREAD_SLOTS; i++)
+            if (g_slots[i].tid && g_slots[i].role && !g_slots[i].valid)
+                pthread_kill(g_slots[i].self, SIGUSR1);
+        while (g_parked < want && waited_ms < 6000) {
+            Sleep(5);
+            waited_ms += 5;
+        }
+    }
+#endif
     if (g_parked < want) {
         uint32_t i;
         fprintf(stderr, "  [STATE] snapshot with %ld/%ld threads parked "
@@ -162,7 +306,8 @@ static LONG emu_park_all(void)
         if (getenv("RECOMP_STATE_DEBUG")) {
             for (i = 0; i < MAX_THREAD_SLOTS; i++)
                 if (g_slots[i].tid)
-                    fprintf(stderr, "  [STATE]   tid %u %s\n", g_slots[i].tid,
+                    fprintf(stderr, "  [STATE]   tid %u %-14s %s\n", g_slots[i].tid,
+                            g_slots[i].role ? g_slots[i].role : "?",
                             g_slots[i].valid ? "parked(captured)" : "NOT parked");
         }
     }
@@ -172,6 +317,14 @@ static LONG emu_park_all(void)
 static void emu_release_all(void)
 {
     InterlockedExchange(&g_paused, 0);
+#ifndef _WIN32
+    {
+        uint32_t i;
+        for (i = 0; i < MAX_THREAD_SLOTS; i++)
+            if (g_slots[i].sig_parked)
+                pthread_kill(g_slots[i].self, SIGUSR2);
+    }
+#endif
 }
 
 static void *guest_ram(size_t *size_out)
