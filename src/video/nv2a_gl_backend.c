@@ -424,11 +424,12 @@ static const char *gen_build_source(const Nv2aCombiner *rc,
             "R[8] = t0; R[9] = t1; R[10] = t2; R[11] = t3;\n"
             "R[12].a = %s;\n",
             (rc->stage_program & 0x1F) ? "t0.a" : "1.0");
-    /* Generic stages. */
+    /* Generic stages. Each in its own scope: the temp names repeat. */
     for (s = 0; s < n; s++) {
         uint32_t icw = rc->color_icw[s], ocw = rc->color_ocw[s];
         uint32_t aicw = rc->alpha_icw[s], aocw = rc->alpha_ocw[s];
         uint32_t fl = ocw >> 12, afl = aocw >> 12;
+        gen_add(buf, cap, &len, "{\n");
         gen_add(buf, cap, &len, "R[1] = ");
         gen_unpack(buf, cap, &len, rc->factor0[(flags & 0x010) ? s : 0]);
         gen_add(buf, cap, &len, ";\nR[2] = ");
@@ -487,7 +488,7 @@ static const char *gen_build_source(const Nv2aCombiner *rc,
             gen_add(buf, cap, &len, "R[%u].a = acd;\n", aocw & 0xF);
         if ((aocw >> 8) & 0xF)
             gen_add(buf, cap, &len, "R[%u].a = ams;\n", (aocw >> 8) & 0xF);
-        gen_add(buf, cap, &len, "R[0] = vec4(0.0);\n");
+        gen_add(buf, cap, &len, "R[0] = vec4(0.0);\n}\n");
     }
     /* Final combiner. */
     if (rc->final0 || rc->final1) {
@@ -1472,12 +1473,12 @@ static void gl_draw(const Nv2aSurface *s, const Nv2aBatch *b)
             if (b->vertices[i].rhw > hi_rhw) hi_rhw = b->vertices[i].rhw;
         }
         fprintf(stderr, "[GLTRACE] flip=%u #%u n=%u xy=(%.0f,%.0f)-(%.0f,%.0f)"
-                " z=(%g,%g) rhw=(%g,%g) surf=%ux%u"
+                " z=(%g,%g) rhw=(%g,%g) surf=%08X %ux%u"
                 " tex=%s %08X %ux%u fmt=%02X filt=%08X uv0=%.1f,%.1f blend=%u %X/%X"
                 " atest=%u/%u ztest=%u zfunc=%X zwrite=%u cull=%u/%X/%X sten=%u/%X/%u/%X"
                 " mask=%08X zp=%u count=%u\n",
                 s_flip_no, s_trace_draws, b->count, lo_x, lo_y, hi_x, hi_y,
-                lo_z, hi_z, lo_rhw, hi_rhw, s->width, s->height,
+                lo_z, hi_z, lo_rhw, hi_rhw, s->color_va, s->width, s->height,
                 b->texture ? "on" : "off",
                 b->texture ? b->texture->offset : 0,
                 b->texture ? b->texture->width : 0,
