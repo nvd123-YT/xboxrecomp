@@ -354,6 +354,35 @@ static int ensure_fbo(uint32_t va, uint32_t w, uint32_t h)
     for (i = 0; i < s_surf_count; i++)
         if (s_surfs[i].va == va && s_surfs[i].gw == w && s_surfs[i].gh == h) { sf = &s_surfs[i]; break; }
     if (sf && sf->fbo) {
+        /* Cross-size switch at the same VA between LARGE surfaces
+         * (the front-end's 1278x479 scene pass and 1280x480 panel
+         * pass sharing one guest memory): copy the sibling's pixels
+         * over so the scene shows through the panel's transparent
+         * interior. Gated to large surfaces only -- blitting the
+         * 640/238 passes mid-transition smeared fades (reverted
+         * attempts). RECOMP_GL_NO_BLITSYNC=1 disables. */
+        static int no_sync = -1;
+        GlSurf *old = NULL;
+        if (no_sync < 0)
+            no_sync = getenv("RECOMP_GL_NO_BLITSYNC") ? 1 : 0;
+        for (i = 0; i < s_surf_count; i++) {
+            if (s_surfs[i].va == va && &s_surfs[i] != sf && s_surfs[i].fbo
+                && (!old || s_surfs[i].used > old->used))
+                old = &s_surfs[i];
+        }
+        if (!no_sync && old && old->used > sf->used
+            && sf->gw >= 1000 && old->gw >= 1000) {
+            GLsizei bw = (GLsizei)(old->w < sf->w ? old->w : sf->w);
+            GLsizei bh = (GLsizei)(old->h < sf->h ? old->h : sf->h);
+            if (getenv("RECOMP_GL_BLIT_LOG"))
+                fprintf(stderr, "  [BLIT] flip=%u va=%08X %ux%u -> %ux%u\n",
+                        s_flip_no, va, old->gw, old->gh, sf->gw, sf->gh);
+            glBindFramebuffer(GL_READ_FRAMEBUFFER, old->fbo);
+            glBindFramebuffer(GL_DRAW_FRAMEBUFFER, sf->fbo);
+            glBlitFramebuffer(0, 0, bw, bh, 0, 0, bw, bh,
+                              GL_COLOR_BUFFER_BIT, GL_NEAREST);
+            glBindFramebuffer(GL_FRAMEBUFFER, sf->fbo);
+        }
         sf->used = sf->touched = ++s_surf_clock;
         s_fbo = sf->fbo; s_fbo_tex = sf->tex; s_fbo_depth = sf->depth;
         s_fbo_w = sf->w; s_fbo_h = sf->h; s_cur_surf_va = va; s_cur_surf = sf;
