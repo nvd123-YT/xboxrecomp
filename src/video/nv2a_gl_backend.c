@@ -108,6 +108,13 @@ static uint32_t s_clear_depth_raw;      /* for glClearDepth on the next clear */
 static uint32_t s_last_aa_x = 1, s_last_aa_y = 1;
 static float    s_depth_min = 0.0f, s_depth_max = 1.0f;
 
+#ifndef GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT
+#define GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT 0x84FE
+#endif
+#ifndef GL_TEXTURE_MAX_ANISOTROPY_EXT
+#define GL_TEXTURE_MAX_ANISOTROPY_EXT 0x84FE
+#endif
+
 static const char *VS =
 "#version 150 core\n"
 "in vec3 aPos;\n"
@@ -652,8 +659,25 @@ static GLuint texture_for(const Nv2aTexture *t)
             case 0x2601: fmin = GL_LINEAR; break;
             default:     fmin = GL_NEAREST; break;
             }
-            if (fmin >= GL_NEAREST_MIPMAP_NEAREST && fmin <= GL_LINEAR_MIPMAP_LINEAR)
+            if (fmin >= GL_NEAREST_MIPMAP_NEAREST && fmin <= GL_LINEAR_MIPMAP_LINEAR) {
                 glGenerateMipmap(GL_TEXTURE_2D);
+                /* Anisotropic filtering: without it, grazing-angle
+                 * ground textures crawl/shimmer as the camera moves
+                 * (the NV2A has aniso support and titles ask for it
+                 * in the filter word's anisotropy field). Cap at 16x
+                 * or the device maximum, whichever is lower. */
+                {
+                    static float max_aniso = -1.0f;
+                    float want = 16.0f;
+                    if (max_aniso < 0) {
+                        glGetFloatv(GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT, &max_aniso);
+                        if (max_aniso < 1.0f) max_aniso = 1.0f;
+                    }
+                    if (want > max_aniso) want = max_aniso;
+                    glTexParameterf(GL_TEXTURE_2D,
+                                    GL_TEXTURE_MAX_ANISOTROPY_EXT, want);
+                }
+            }
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, fmin);
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER,
                             magf == 0x2601 ? GL_LINEAR : GL_NEAREST);
@@ -967,7 +991,7 @@ static void gl_draw(const Nv2aSurface *s, const Nv2aBatch *b)
     /* Polygon offset (decals, road markings, blob shadows): without
      * it coplanar geometry z-fights and the ground appears to tear
      * and glitch whenever the camera moves. */
-    if (r->poly_offset_enable) {
+    if (r->poly_offset_enable && !getenv("RECOMP_GL_NO_POLYOFFSET")) {
         glEnable(GL_POLYGON_OFFSET_FILL);
         glPolygonOffset(r->poly_offset_factor, r->poly_offset_units);
     } else {
