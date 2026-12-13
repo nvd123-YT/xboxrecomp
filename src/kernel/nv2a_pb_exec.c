@@ -807,6 +807,24 @@ static void current_surface(Nv2aSurface *out)
     out->bytes_per_pixel = surface_bpp();
     out->aa_sx           = s_gpu.aa_sx > 1.5f ? 2 : 1;
     out->aa_sy           = s_gpu.aa_sy > 1.5f ? 2 : 1;
+    /* Clear rect in LOGICAL pixels (the back end scales by AA like
+     * Xemu's clear): NV097 values are logical; the clip fallback
+     * converts real clip coords back to logical. */
+    if ((s_gpu.clear_rect_set & 3) == 3) {
+        uint32_t x0 = s_gpu.clear_rect_h & 0xFFFF;
+        uint32_t x1 = (s_gpu.clear_rect_h >> 16) + 1;
+        uint32_t y0 = s_gpu.clear_rect_v & 0xFFFF;
+        uint32_t y1 = (s_gpu.clear_rect_v >> 16) + 1;
+        out->clear_x = x0;
+        out->clear_y = y0;
+        out->clear_w = x1 > x0 ? x1 - x0 : 0;
+        out->clear_h = y1 > y0 ? y1 - y0 : 0;
+    } else {
+        out->clear_x = s_gpu.clip_x / out->aa_sx;
+        out->clear_y = s_gpu.clip_y / out->aa_sy;
+        out->clear_w = s_gpu.clip_w / out->aa_sx;
+        out->clear_h = s_gpu.clip_h / out->aa_sy;
+    }
 }
 
 /* Render state in the NV2A's own values, gathered from what the executor

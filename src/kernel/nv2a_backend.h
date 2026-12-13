@@ -38,6 +38,10 @@ typedef struct {
     uint32_t pitch;             /* bytes per row */
     uint32_t bytes_per_pixel;   /* 2 or 4 */
     uint32_t aa_sx, aa_sy;      /* 1 or 2 each */
+    /* CLEAR_RECT in real pixels (the clip rect when unset): Xemu
+     * scissors clears to it, so a border-only clear leaves the
+     * already-drawn scene interior intact. */
+    uint32_t clear_x, clear_y, clear_w, clear_h;
 } Nv2aSurface;
 
 /* A texture as the title programmed it. uv in Nv2aVertex are in texels. */

@@ -62,8 +62,11 @@ static uint32_t s_fbo_w, s_fbo_h;
  * then decoded black guest RAM -- leaving a black frame with only the
  * direct-to-display HUD visible. The s_fbo* globals mirror the slot most
  * recently bound, which is what flip presents. */
-typedef struct { uint32_t va, w, h, gw, gh, used; GLuint fbo, tex, depth; } GlSurf;
-static GlSurf s_surfs[8];
+typedef struct { uint32_t va, w, h, gw, gh, used, touched; GLuint fbo, tex, depth; } GlSurf;
+    /* used: last render-bind clock (cross-size blit direction);
+     * touched: last any use (render or sample) for eviction. */
+#define GL_SURF_MAX 16
+static GlSurf s_surfs[GL_SURF_MAX];
 static int    s_surf_count;
 static uint32_t s_surf_clock;
 static uint32_t s_cur_surf_va;
@@ -92,7 +95,7 @@ static uint32_t s_copy_w, s_copy_h;
 
 static GLint s_u_size, s_u_z, s_u_tex, s_u_tex_size, s_u_use_tex,
              s_u_alpha_test, s_u_alpha_ref, s_u_force_white, s_u_force_uv, s_u_affine_uv,
-             s_u_aniso,
+             s_u_aniso, s_u_lod_override,
              s_u_aa, s_u_round;
 
 static uint8_t *s_readback;
@@ -162,8 +165,10 @@ static const char *FS =
 "uniform float uForceUV;\n"
 "uniform float uAffineUV;\n"
 "uniform float uAniso;\n"   /* software aniso taps (macOS GL has no EXT aniso) */
+"uniform float uLodOverride;\n"  /* >=0: force textureLod (diagnostic) */
 "out vec4 oColor;\n"
 "vec4 sample_tex(vec2 uv) {\n"
+"    if (uLodOverride >= 0.0) return textureLod(uTex, uv, uLodOverride);\n"
 "    if (uAniso > 1.5 && uForceUV == 0.0) {\n"
 "        vec2 dx = dFdx(uv) * uTexSize;\n"
 "        vec2 dy = dFdy(uv) * uTexSize;\n"
@@ -287,6 +292,7 @@ static int init_context(void)
     s_u_force_uv = glGetUniformLocation(s_prog, "uForceUV");
     s_u_affine_uv = glGetUniformLocation(s_prog, "uAffineUV");
     s_u_aniso     = glGetUniformLocation(s_prog, "uAniso");
+    s_u_lod_override = glGetUniformLocation(s_prog, "uLodOverride");
     s_u_alpha_ref  = glGetUniformLocation(s_prog, "uAlphaRef");
 
     glGenVertexArrays(1, &s_vao);
@@ -325,6 +331,8 @@ static void surf_delete(GlSurf *sf)
     sf->fbo = sf->tex = sf->depth = 0;
 }
 
+static void dump_fbo_file(GLuint fbo, uint32_t w, uint32_t h, const char *path);
+
 /* Bind (creating if needed) the render target for colour surface `va` at
  * w x h, and mirror it into the s_fbo* globals. */
 static int ensure_fbo(uint32_t va, uint32_t w, uint32_t h)
@@ -344,18 +352,18 @@ static int ensure_fbo(uint32_t va, uint32_t w, uint32_t h)
     for (i = 0; i < s_surf_count; i++)
         if (s_surfs[i].va == va && s_surfs[i].gw == w && s_surfs[i].gh == h) { sf = &s_surfs[i]; break; }
     if (sf && sf->fbo) {
-        sf->used = ++s_surf_clock;
+        sf->used = sf->touched = ++s_surf_clock;
         s_fbo = sf->fbo; s_fbo_tex = sf->tex; s_fbo_depth = sf->depth;
         s_fbo_w = sf->w; s_fbo_h = sf->h; s_cur_surf_va = va; s_cur_surf = sf;
         return 1;
     }
     if (!sf) {
-        if (s_surf_count < 8) {
+        if (s_surf_count < GL_SURF_MAX) {
             sf = &s_surfs[s_surf_count++];
         } else {
             sf = &s_surfs[0];
-            for (i = 1; i < 8; i++)
-                if (s_surfs[i].used < sf->used) sf = &s_surfs[i];
+            for (i = 1; i < GL_SURF_MAX; i++)
+                if (s_surfs[i].touched < sf->touched) sf = &s_surfs[i];
         }
         memset(sf, 0, sizeof *sf);
         sf->va = va;
@@ -373,7 +381,7 @@ static int ensure_fbo(uint32_t va, uint32_t w, uint32_t h)
         sf->gw = w; sf->gh = h; sf->w = fw; sf->h = fh;
         w = fw; h = fh;
     }
-    sf->used = ++s_surf_clock;
+    sf->used = sf->touched = ++s_surf_clock;
     glGenTextures(1, &sf->tex);
     glBindTexture(GL_TEXTURE_2D, sf->tex);
     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, (GLsizei)w, (GLsizei)h, 0,
@@ -408,8 +416,10 @@ static GlSurf *surf_find(uint32_t va, uint32_t w, uint32_t h)
     int i;
     for (i = 0; i < s_surf_count; i++)
         if (s_surfs[i].va == va && s_surfs[i].gw == w && s_surfs[i].gh == h
-            && s_surfs[i].tex)
+            && s_surfs[i].tex) {
+            s_surfs[i].touched = ++s_surf_clock;   /* eviction clock only */
             return &s_surfs[i];
+        }
     return NULL;
 }
 
@@ -797,6 +807,17 @@ static void gl_clear(const Nv2aSurface *s, const Nv2aRenderState *rs,
 
     if (!init_context() || !ensure_fbo(s->color_va, s->width, s->height))
         return;
+    {
+        static const char *cl = (const char *)-1;
+        static unsigned clogged;
+        if (cl == (const char *)-1)
+            cl = getenv("RECOMP_GL_CLEAR_LOG");
+        if (cl && s_flip_no > 4000 && clogged++ < 4000)
+            fprintf(stderr, "  [GLCLEAR] flip=%u va=%08X surf=%ux%u rect=%u,%u %ux%u flags=%X argb=%08X\n",
+                    s_flip_no, s->color_va, s->width, s->height,
+                    s->clear_x, s->clear_y,
+                    s->clear_w, s->clear_h, flags, argb);
+    }
     gl_invalidate_run();
     glBindFramebuffer(GL_FRAMEBUFFER, s_fbo);
     glViewport(0, 0, (GLsizei)s_fbo_w, (GLsizei)s_fbo_h);
@@ -830,6 +851,7 @@ static void gl_clear(const Nv2aSurface *s, const Nv2aRenderState *rs,
     }
     if (bits)
         glClear(bits);
+    glDisable(GL_SCISSOR_TEST);
 
     /* Do not let a clear leave the pipeline in a masked state for the next
      * batch; draw() sets everything it depends on anyway. */
@@ -889,6 +911,45 @@ static GLenum stencil_op(uint32_t o)
     case 0x8508: return GL_DECR_WRAP;
     default:     return GL_KEEP;
     }
+}
+
+/* Read back an FBO (render-pixel size w*h) to a BMP. */
+static void dump_fbo_file(GLuint fbo, uint32_t w, uint32_t h, const char *path)
+{
+    size_t need = (size_t)w * h * 4;
+    uint8_t *px = (uint8_t *)malloc(need);
+    FILE *f;
+    if (!px)
+        return;
+    glFinish();
+    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+    glPixelStorei(GL_PACK_ALIGNMENT, 1);
+    glReadPixels(0, 0, (GLsizei)w, (GLsizei)h, GL_RGBA, GL_UNSIGNED_BYTE, px);
+    f = fopen(path, "wb");
+    if (f) {
+        uint32_t y, x, rowpx = w * 3, pad = rowpx & 3;
+        uint8_t hdr[54] = {0};
+        hdr[0] = 'B'; hdr[1] = 'M';
+        *(uint32_t *)(hdr + 2) = 54 + h * (rowpx + (pad ? 4 - pad : 0));
+        *(uint32_t *)(hdr + 10) = 54;
+        *(uint32_t *)(hdr + 14) = 40;
+        *(int32_t *)(hdr + 18) = (int32_t)w;
+        *(int32_t *)(hdr + 22) = (int32_t)h;
+        *(uint16_t *)(hdr + 26) = 1;
+        *(uint16_t *)(hdr + 28) = 24;
+        fwrite(hdr, 1, 54, f);
+        for (y = 0; y < h; y++) {
+            const uint8_t *r = px + (size_t)y * w * 4;
+            for (x = 0; x < w; x++) {
+                uint8_t bgr[3] = { r[x*4+2], r[x*4+1], r[x*4] };
+                fwrite(bgr, 1, 3, f);
+            }
+            if (pad) { uint8_t z[3] = {0,0,0}; fwrite(z, 1, 4 - pad, f); }
+        }
+        fclose(f);
+        fprintf(stderr, "  [GL] surface dump %s (%ux%u)\n", path, w, h);
+    }
+    free(px);
 }
 
 static void gl_draw(const Nv2aSurface *s, const Nv2aBatch *b)
@@ -1164,8 +1225,52 @@ static void gl_draw(const Nv2aSurface *s, const Nv2aBatch *b)
                     unsigned long long sum = 0; size_t k3, n3 = (size_t)b->texture->width * b->texture->height;
                     glBindTexture(GL_TEXTURE_2D, id);
                     if (px) {
+                        unsigned long long asum = 0;
                         glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_UNSIGNED_BYTE, px);
-                        for (k3 = 0; k3 < n3; k3++) sum += px[k3*4] + px[k3*4+1] + px[k3*4+2];
+                        for (k3 = 0; k3 < n3; k3++) {
+                            sum += px[k3*4] + px[k3*4+1] + px[k3*4+2];
+                            asum += px[k3*4+3];
+                        }
+                        fprintf(stderr, "  [GL] WATCHALPHA %08X alphamean=%llu\n",
+                                b->texture->offset, n3 ? asum / n3 : 0);
+                        if (shown == 1) {
+                            /* Dump RGBA as BMP (alpha in the file's
+                             * unused byte is dropped; also log alpha
+                             * histogram buckets). */
+                            char path[512];
+                            FILE *f;
+                            unsigned ab[4] = {0,0,0,0};
+                            for (k3 = 0; k3 < n3; k3++) ab[px[k3*4+3] >> 6]++;
+                            fprintf(stderr, "  [GL] WATCHALPHA %08X buckets a0-63=%u a64-127=%u a128-191=%u a192-255=%u\n",
+                                    b->texture->offset, ab[0], ab[1], ab[2], ab[3]);
+                            snprintf(path, sizeof path,
+                                     "/tmp/hr-investigate/watch_%08X.bmp",
+                                     b->texture->offset);
+                            f = fopen(path, "wb");
+                            if (f) {
+                                uint32_t y, x, rowpx = b->texture->width * 4, pad = rowpx & 3;
+                                uint8_t hdr[54] = {0};
+                                hdr[0] = 'B'; hdr[1] = 'M';
+                                *(uint32_t *)(hdr + 2) = 54 + b->texture->height * (rowpx + (pad ? 4 - pad : 0));
+                                *(uint32_t *)(hdr + 10) = 54;
+                                *(uint32_t *)(hdr + 14) = 40;
+                                *(int32_t *)(hdr + 18) = (int32_t)b->texture->width;
+                                *(int32_t *)(hdr + 22) = (int32_t)b->texture->height;
+                                *(uint16_t *)(hdr + 26) = 1;
+                                *(uint16_t *)(hdr + 28) = 32;
+                                fwrite(hdr, 1, 54, f);
+                                for (y = 0; y < b->texture->height; y++) {
+                                    const uint8_t *r = px + y * (size_t)b->texture->width * 4;
+                                    for (x = 0; x < b->texture->width; x++) {
+                                        uint8_t bgra[4] = { r[x*4+2], r[x*4+1], r[x*4], r[x*4+3] };
+                                        fwrite(bgra, 1, 4, f);
+                                    }
+                                    if (pad) { uint8_t z[3] = {0,0,0}; fwrite(z, 1, 4 - pad, f); }
+                                }
+                                fclose(f);
+                                fprintf(stderr, "  [GL] WATCHDUMP %s\n", path);
+                            }
+                        }
                         free(px);
                     }
                     fprintf(stderr, "  [GL] WATCH %08X id=%u %ux%u fmt=%02X uv0=(%g,%g) addr=%u/%u texmean=%llu flip=%u\n",
@@ -1209,6 +1314,14 @@ static void gl_draw(const Nv2aSurface *s, const Nv2aBatch *b)
                 }
                 if (taps > 8.0f) taps = 8.0f;
                 glUniform1f(s_u_aniso, taps);
+                {
+                    static float lod_ov = -2.0f;
+                    if (lod_ov == -2.0f) {
+                        const char *e = getenv("RECOMP_GL_LOD_OVERRIDE");
+                        lod_ov = e ? (float)atof(e) : -1.0f;
+                    }
+                    glUniform1f(s_u_lod_override, lod_ov);
+                }
             }
         } else {
             glUniform1i(s_u_use_tex, 0);
@@ -1222,6 +1335,28 @@ static void gl_draw(const Nv2aSurface *s, const Nv2aBatch *b)
     glBufferData(GL_ARRAY_BUFFER,
                  (GLsizeiptr)b->count * (GLsizeiptr)sizeof(Nv2aVertex),
                  b->vertices, GL_STREAM_DRAW);
+    {
+        /* RECOMP_GL_MID_PANEL=1: dump the target just before the
+         * fullscreen additive quad (samples 804C8000) draws -- the
+         * surface state after panel tiles, before the additive.
+         * Gated on a panel-tile draw earlier in the same flip. */
+        static const char *mp2 = (const char *)-1;
+        static int pdone;
+        static unsigned panel_flip, title_flip;
+        if (mp2 == (const char *)-1)
+            mp2 = getenv("RECOMP_GL_MID_PANEL");
+        if (b->texture && b->texture->offset == 0x8118A000)
+            panel_flip = s_flip_no;
+        if (b->texture && b->texture->offset == 0x80B37000)
+            title_flip = s_flip_no;
+        if (mp2 && !pdone && panel_flip == s_flip_no
+            && title_flip == s_flip_no && b->texture
+            && b->texture->offset == 0x804C8000 && s->width == 1280) {
+            pdone = 1;
+            dump_fbo_file(s_fbo, s_fbo_w, s_fbo_h,
+                          "/tmp/hr-investigate/pre_additive.bmp");
+        }
+    }
     glDrawArrays(GL_TRIANGLES, 0, (GLsizei)b->count);
     {
         /* RECOMP_GL_MIDDUMP=<draw indices csv>:<flip>: dump the target
