@@ -964,6 +964,15 @@ static void gl_draw(const Nv2aSurface *s, const Nv2aBatch *b)
         glDisable(GL_DEPTH_TEST);
     }
     glDepthMask(r->depth_write ? GL_TRUE : GL_FALSE);
+    /* Polygon offset (decals, road markings, blob shadows): without
+     * it coplanar geometry z-fights and the ground appears to tear
+     * and glitch whenever the camera moves. */
+    if (r->poly_offset_enable) {
+        glEnable(GL_POLYGON_OFFSET_FILL);
+        glPolygonOffset(r->poly_offset_factor, r->poly_offset_units);
+    } else {
+        glDisable(GL_POLYGON_OFFSET_FILL);
+    }
 
     /* Stencil. A title that marks pixels in one pass and confines the next
      * to them depends on this surviving between draws. */

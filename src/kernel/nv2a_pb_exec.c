@@ -821,6 +821,9 @@ static void current_render_state(Nv2aRenderState *r)
     r->alpha_test_enable = s_gpu.alpha_test;
     r->alpha_func        = s_gpu.alpha_func;
     r->alpha_ref         = s_gpu.alpha_ref;
+    r->poly_offset_enable = s_reg[0x0338 / 4] & 1;
+    r->poly_offset_factor = reg_f(0x0384);
+    r->poly_offset_units  = reg_f(0x0388);
     r->depth_test_enable = s_gpu.depth_test;
     r->depth_func        = s_gpu.depth_func;
     r->depth_write       = s_gpu.depth_mask;

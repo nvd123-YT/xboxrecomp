@@ -69,6 +69,8 @@ typedef struct {
     uint32_t blend_enable, blend_src, blend_dst, blend_eq, blend_color;
     uint32_t alpha_test_enable, alpha_func, alpha_ref;   /* ref 0..255 */
     uint32_t depth_test_enable, depth_func, depth_write;
+    uint32_t poly_offset_enable;                     /* SET_POLY_OFFSET_FILL_ENABLE */
+    float    poly_offset_factor, poly_offset_units;  /* SCALE_FACTOR / BIAS (depth units) */
     uint32_t color_mask;
     uint32_t cull_enable, cull_face, front_face;
     uint32_t zeta_va;                                    /* 0: no depth surface */
