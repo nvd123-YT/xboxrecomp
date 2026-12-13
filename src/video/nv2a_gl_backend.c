@@ -95,7 +95,7 @@ static uint32_t s_copy_w, s_copy_h;
 
 static GLint s_u_size, s_u_z, s_u_tex, s_u_tex_size, s_u_use_tex,
              s_u_alpha_test, s_u_alpha_ref, s_u_force_white, s_u_force_uv, s_u_affine_uv,
-             s_u_aniso, s_u_lod_override,
+             s_u_aniso, s_u_lod_override, s_u_rhw_vis,
              s_u_aa, s_u_round;
 
 static uint8_t *s_readback;
@@ -110,6 +110,8 @@ static int      s_trace_from = -1;
 static int      s_trace_new_after = -1;
 static unsigned s_trace_frames;
 static unsigned s_trace_draws;
+static unsigned s_draw_seq;    /* draws since last flip, all draws (clear logs) */
+static int s_cyan_this_flip;   /* a FF80FFFF clear ran this flip (watch gate) */
 
 static uint32_t s_clear_depth_raw;      /* for glClearDepth on the next clear */
 static uint32_t s_last_aa_x = 1, s_last_aa_y = 1;
@@ -124,7 +126,7 @@ static float    s_depth_min = 0.0f, s_depth_max = 1.0f;
 
 static const char *VS =
 "#version 150 core\n"
-"in vec3 aPos;\n"
+"in vec4 aPos;\n"
 "in vec4 aColor;\n"
 "in vec2 aUV;\n"
 "in float aRhw;\n"
@@ -148,8 +150,8 @@ static const char *VS =
 "    gl_Position = vec4(ndc, d * 2.0 - 1.0, 1.0);\n"
 "    vColor = aColor.bgra;\n"   /* 0xAARRGGBB in memory is B,G,R,A bytes */
 "    vUV = aUV;\n"
-"    vUVw = aUV * aRhw;\n"
-"    vRhw = aRhw;\n"
+"    vUVw = aUV * aPos.w;\n"
+"    vRhw = aPos.w;\n"
 "}\n";
 
 static const char *FS =
@@ -166,6 +168,7 @@ static const char *FS =
 "uniform float uForceWhite;\n"
 "uniform float uForceUV;\n"
 "uniform float uAffineUV;\n"
+"uniform float uRhwVis;\n"
 "uniform float uAniso;\n"   /* software aniso taps (macOS GL has no EXT aniso) */
 "uniform float uLodOverride;\n"  /* >=0: force textureLod (diagnostic) */
 "out vec4 oColor;\n"
@@ -175,10 +178,17 @@ static const char *FS =
 "        vec2 dx = dFdx(uv) * uTexSize;\n"
 "        vec2 dy = dFdy(uv) * uTexSize;\n"
 "        float lx = length(dx), ly = length(dy);\n"
-"        float lod = log2(max(max(lx, ly), 1e-5));\n"
-"        vec2 dir = (lx > ly ? dx / max(lx, 1e-5) : dy / max(ly, 1e-5)) / uTexSize;\n"
+"        /* Mip by the MINOR axis (hardware aniso): taps spread along\n"
+"         * the major axis at this lod. Major-axis lod swims. */\n"
+"        float lod = log2(max(min(lx, ly), 1e-5));\n"
 "        float ratio = clamp(max(lx, ly) / max(min(lx, ly), 1e-5), 1.0, uAniso);\n"
 "        float steps = ceil(ratio);\n"
+"        /* Taps must spread across the WHOLE major-axis footprint\n"
+"         * (major = texels traversed per pixel), spaced major/steps\n"
+"         * apart. A unit-texel step clusters them at the centre and\n"
+"         * grazing ground aliases anyway. */\n"
+"        vec2 major = lx > ly ? dx : dy;\n"
+"        vec2 dir = major / (steps * uTexSize);\n"
 "        vec4 acc = vec4(0.0);\n"
 "        for (int i = 0; i < 8; i++) {\n"
 "            if (float(i) >= steps) break;\n"
@@ -193,6 +203,11 @@ static const char *FS =
 "    if (uUseTex != 0)\n"
 "        t = sample_tex(uForceUV != 0.0 ? vec2(0.5) : (uAffineUV != 0.0 ? vUV : (vRhw != 0.0 ? (vUVw / vRhw) : vUV)) / uTexSize);\n"
 "    vec4 c = vColor * t;\n"
+"    if (uRhwVis != 0.0) {\n"
+"        float dq = abs((vUVw.x / max(vRhw, 1e-6)) - vUV.x);\n"
+"        c = vec4(clamp(dq * 0.02, 0.0, 1.0), clamp(vRhw * 16.0, 0.0, 1.0), 0.0, 1.0);\n"
+"    }\n"
+"    if (uRhwVis != 0.0 && !(vRhw >= 0.0)) c = vec4(1.0, 0.0, 1.0, 1.0);\n"
     "    if (uForceWhite != 0.0) c = t;\n"
 "    if (uAlphaTest != 0 && c.a < uAlphaRef)\n"
 "        discard;\n"
@@ -293,6 +308,7 @@ static int init_context(void)
     s_u_force_white = glGetUniformLocation(s_prog, "uForceWhite");
     s_u_force_uv = glGetUniformLocation(s_prog, "uForceUV");
     s_u_affine_uv = glGetUniformLocation(s_prog, "uAffineUV");
+    s_u_rhw_vis   = glGetUniformLocation(s_prog, "uRhwVis");
     s_u_aniso     = glGetUniformLocation(s_prog, "uAniso");
     s_u_lod_override = glGetUniformLocation(s_prog, "uLodOverride");
     s_u_alpha_ref  = glGetUniformLocation(s_prog, "uAlphaRef");
@@ -301,18 +317,31 @@ static int init_context(void)
     glGenBuffers(1, &s_vbo);
     glBindVertexArray(s_vao);
     glBindBuffer(GL_ARRAY_BUFFER, s_vbo);
-    glEnableVertexAttribArray(0);
-    glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(Nv2aVertex),
-                          (const void *)offsetof(Nv2aVertex, x));
-    glEnableVertexAttribArray(1);
-    glVertexAttribPointer(1, 4, GL_UNSIGNED_BYTE, GL_TRUE, sizeof(Nv2aVertex),
-                          (const void *)offsetof(Nv2aVertex, diffuse));
-    glEnableVertexAttribArray(2);
-    glVertexAttribPointer(2, 2, GL_FLOAT, GL_FALSE, sizeof(Nv2aVertex),
-                          (const void *)offsetof(Nv2aVertex, u));
-    glEnableVertexAttribArray(3);
-    glVertexAttribPointer(3, 1, GL_FLOAT, GL_FALSE, sizeof(Nv2aVertex),
-                          (const void *)offsetof(Nv2aVertex, rhw));
+    {
+        /* Bind by the LINKED locations, not the requested ones: if the
+         * linker placed an attribute elsewhere (observed with aRhw on
+         * Apple GL), the VAO feeds the wrong slot and the attribute
+         * reads its generic constant (aRhw = 1.0: perspective-correct
+         * UVs silently degrade to affine -- ground textures swim). */
+        static const struct { const char *name; GLint size; GLenum type;
+                              size_t off; } attrs[4] = {
+            { "aPos",   4, GL_FLOAT,         offsetof(Nv2aVertex, x) },
+            { "aColor", 4, GL_UNSIGNED_BYTE, offsetof(Nv2aVertex, diffuse) },
+            { "aUV",    2, GL_FLOAT,         offsetof(Nv2aVertex, u) },
+            { "aRhw",   1, GL_FLOAT,         offsetof(Nv2aVertex, rhw) },
+        };
+        int ai;
+        for (ai = 0; ai < 4; ai++) {
+            GLint loc = glGetAttribLocation(s_prog, attrs[ai].name);
+            fprintf(stderr, "  [GL] attrib %s -> %d\n", attrs[ai].name, (int)loc);
+            if (loc < 0)
+                continue;
+            glEnableVertexAttribArray((GLuint)loc);
+            glVertexAttribPointer((GLuint)loc, attrs[ai].size, attrs[ai].type,
+                                  attrs[ai].type != GL_FLOAT, sizeof(Nv2aVertex),
+                                  (const void *)attrs[ai].off);
+        }
+    }
     glBindVertexArray(0);
 
     glDisable(GL_SCISSOR_TEST);
@@ -369,6 +398,19 @@ static int ensure_fbo(uint32_t va, uint32_t w, uint32_t h)
             if (s_surfs[i].va == va && &s_surfs[i] != sf && s_surfs[i].fbo
                 && (!old || s_surfs[i].used > old->used))
                 old = &s_surfs[i];
+        }
+        {
+            static const char *swl = (const char *)-1;
+            if (swl == (const char *)-1)
+                swl = getenv("RECOMP_GL_SWITCH_LOG");
+            if (swl && s_cur_surf_va == va && s_cur_surf != sf)
+                fprintf(stderr, "  [SWITCH] flip=%u drawseq=%u va=%08X %ux%u -> %ux%u blit=%d\n",
+                        s_flip_no, s_draw_seq, va,
+                        s_cur_surf ? s_cur_surf->gw : 0,
+                        s_cur_surf ? s_cur_surf->gh : 0,
+                        sf->gw, sf->gh,
+                        (!no_sync && old && old->used > sf->used
+                         && sf->gw >= 1000 && old->gw >= 1000) ? 1 : 0);
         }
         if (!no_sync && old && old->used > sf->used
             && sf->gw >= 1000 && old->gw >= 1000) {
@@ -843,11 +885,13 @@ static void gl_clear(const Nv2aSurface *s, const Nv2aRenderState *rs,
         static unsigned clogged;
         if (cl == (const char *)-1)
             cl = getenv("RECOMP_GL_CLEAR_LOG");
-        if (cl && argb == 0xFF80FFFFu && clogged++ < 4000)
-            fprintf(stderr, "  [GLCLEAR] flip=%u va=%08X surf=%ux%u rect=%u,%u %ux%u flags=%X argb=%08X\n",
-                    s_flip_no, s->color_va, s->width, s->height,
+        if (cl && clogged++ < 60000)
+            fprintf(stderr, "  [GLCLEAR] flip=%u drawseq=%u va=%08X surf=%ux%u rect=%u,%u %ux%u flags=%X argb=%08X\n",
+                    s_flip_no, s_draw_seq, s->color_va, s->width, s->height,
                     s->clear_x, s->clear_y,
                     s->clear_w, s->clear_h, flags, argb);
+        if (argb == 0xFF80FFFFu)
+            s_cyan_this_flip = 1;
     }
     gl_invalidate_run();
     glBindFramebuffer(GL_FRAMEBUFFER, s_fbo);
@@ -880,9 +924,79 @@ static void gl_clear(const Nv2aSurface *s, const Nv2aRenderState *rs,
         glStencilMask(0xFF);
         bits |= GL_STENCIL_BUFFER_BIT;
     }
-    if (bits)
-        glClear(bits);
+    /* Hardware clears CLEAR_RECT only (Xemu: rect clamped to the
+     * surface, xmin=min(xmin,w-1), xmax=max(xmin,min(xmax,w-1))).
+     * Clearing the whole FBO here wiped scenes when the guest cleared
+     * a sub-rect mid-frame (RESUME panel: interior painted with the
+     * clear colour over the composited scene). The rect arrives in
+     * logical pixels; the FBO may be AA- and/or render-scale-sized.
+     * Partial-channel colour clears go through the colour mask. */
+    {
+        uint32_t lw = s->width / (s->aa_sx ? s->aa_sx : 1);
+        uint32_t lh = s->height / (s->aa_sy ? s->aa_sy : 1);
+        uint32_t cx = s->clear_x, cy = s->clear_y;
+        uint32_t cw = s->clear_w, ch = s->clear_h;
+        if (lw && lh) {
+            uint32_t x1, y1;
+            if (cx > lw - 1) cx = lw - 1;
+            if (cy > lh - 1) cy = lh - 1;
+            x1 = cx + cw; if (x1 > lw) x1 = lw; if (x1 < cx) x1 = cx;
+            y1 = cy + ch; if (y1 > lh) y1 = lh; if (y1 < cy) y1 = cy;
+            cw = x1 - cx; ch = y1 - cy;
+            if ((bits & GL_COLOR_BUFFER_BIT) && (flags & 0xF0) != 0xF0)
+                glColorMask((flags & 0x10) != 0, (flags & 0x20) != 0,
+                            (flags & 0x40) != 0, (flags & 0x80) != 0);
+            if (bits) {
+                float fx = (float)s_fbo_w / (float)lw;
+                float fy = (float)s_fbo_h / (float)lh;
+                GLint sx = (GLint)(cx * fx);
+                GLint sw = (GLint)(cw * fx + 0.5f);
+                GLint sh = (GLint)(ch * fy + 0.5f);
+                /* Guest y grows downward; GL scissor origin is bottom. */
+                GLint sy = (GLint)s_fbo_h - (GLint)((cy + ch) * fy + 0.5f);
+                if (sw > 0 && sh > 0) {
+                    glEnable(GL_SCISSOR_TEST);
+                    glScissor(sx, sy, sw, sh);
+                    glClear(bits);
+                }
+            }
+            glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+        } else if (bits) {
+            glClear(bits);
+        }
+    }
     glDisable(GL_SCISSOR_TEST);
+
+    /* Sibling-size FBOs at the same VA share the guest's one zeta
+     * buffer on hardware: the guest's clear (issued at the panel
+     * size) resets depth for the scene pass at the other size too.
+     * Without this the scene FBO keeps last frame's depth and the
+     * redrawn scene depth-fails everywhere (solid clear colour in
+     * the 1278 pass copied over the panel by blit-sync). */
+    if (bits & (GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT)) {
+        int i;
+        GLbitfield dbits = bits & (GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
+        if (flags & 0x1) {
+            uint32_t z = (zstencil >> 8) & 0xFFFFFF;
+            glClearDepth(s_depth_min
+                         + (s_depth_max - s_depth_min) * ((double)z / 16777215.0));
+            glDepthMask(GL_TRUE);
+        }
+        if (flags & 0x2) {
+            glClearStencil((GLint)(zstencil & 0xFF));
+            glStencilMask(0xFF);
+        }
+        for (i = 0; i < s_surf_count; i++) {
+            GlSurf *sf = &s_surfs[i];
+            if (sf->va == s->color_va && sf->fbo && sf->fbo != s_fbo) {
+                glBindFramebuffer(GL_FRAMEBUFFER, sf->fbo);
+                glViewport(0, 0, (GLsizei)sf->w, (GLsizei)sf->h);
+                glClear(dbits);
+            }
+        }
+        glBindFramebuffer(GL_FRAMEBUFFER, s_fbo);
+        glViewport(0, 0, (GLsizei)s_fbo_w, (GLsizei)s_fbo_h);
+    }
 
     /* Do not let a clear leave the pipeline in a masked state for the next
      * batch; draw() sets everything it depends on anyway. */
@@ -996,6 +1110,7 @@ static void gl_draw(const Nv2aSurface *s, const Nv2aBatch *b)
         return;
     s_last_aa_x = s->aa_sx ? s->aa_sx : 1;
     s_last_aa_y = s->aa_sy ? s->aa_sy : 1;
+    s_draw_seq++;
 
     glBindFramebuffer(GL_FRAMEBUFFER, s_fbo);
     glViewport(0, 0, (GLsizei)s_fbo_w, (GLsizei)s_fbo_h);
@@ -1029,6 +1144,18 @@ static void gl_draw(const Nv2aSurface *s, const Nv2aBatch *b)
                 return;
             }
         }
+    }
+
+    /* RECOMP_GL_RHW_VIS: skip the fullscreen additive surface quad
+     * (rhw=1, ONE/ONE): it would saturate the vis green channel over
+     * the whole frame and hide the scene rhw underneath. */
+    {
+        static int rhwvis = -1;
+        if (rhwvis < 0)
+            rhwvis = getenv("RECOMP_GL_RHW_VIS") ? 1 : 0;
+        if (rhwvis && s_flip_no > 4000 && b->texture
+            && b->texture->offset == 0x804C8000u)
+            return;
     }
 
     /* RECOMP_GL_TRACE=<frame>: the draws of one frame, with bounds and the
@@ -1168,6 +1295,8 @@ static void gl_draw(const Nv2aSurface *s, const Nv2aBatch *b)
                         getenv("RECOMP_GL_FORCE_UV") ? 1.0f : 0.0f);
             glUniform1f(s_u_affine_uv,
                         getenv("RECOMP_GL_AFFINE_UV") ? 1.0f : 0.0f);
+            glUniform1f(s_u_rhw_vis,
+                        getenv("RECOMP_GL_RHW_VIS") ? 1.0f : 0.0f);
         }
         (void)no_blend; (void)no_depth; (void)no_stencil; (void)no_atest; (void)no_tex;
     }
@@ -1234,13 +1363,15 @@ static void gl_draw(const Nv2aSurface *s, const Nv2aBatch *b)
                 (r->color_mask & 0x01000000) ? GL_TRUE : GL_FALSE);
 
     /* Culling. The vertex shader y-flips into GL's coordinate system, which
-     * reverses the winding, so GL's front face is the opposite of the
-     * title's. */
-    if (r->cull_enable) {
+     * reverses the winding, so the guest's CW/CCW must be swapped here
+     * (guest CW 0x900 -> GL_CW): with the executor's consistent strip
+     * winding this keeps floors/walls facing the camera instead of
+     * culling every strip-built surface. */
+    if (r->cull_enable && !getenv("RECOMP_GL_NO_CULL")) {
         glEnable(GL_CULL_FACE);
         glCullFace(r->cull_face == 0x0404 ? GL_FRONT :
                    r->cull_face == 0x0405 ? GL_BACK : GL_FRONT_AND_BACK);
-        glFrontFace(r->front_face == 0x0900 ? GL_CCW : GL_CW);
+        glFrontFace(r->front_face == 0x0900 ? GL_CW : GL_CCW);
     } else {
         glDisable(GL_CULL_FACE);
     }
@@ -1370,6 +1501,31 @@ static void gl_draw(const Nv2aSurface *s, const Nv2aBatch *b)
                  (GLsizeiptr)b->count * (GLsizeiptr)sizeof(Nv2aVertex),
                  b->vertices, GL_STREAM_DRAW);
     {
+        /* RECOMP_GL_VBO_TRACE=1: read back the first verts of big draws
+         * and compare with the CPU array (data vs delivery split). */
+        static const char *vt = (const char *)-1;
+        static int vleft;
+        if (vt == (const char *)-1) {
+            vt = getenv("RECOMP_GL_VBO_TRACE");
+            vleft = vt ? 8 : 0;
+        }
+        if (vt && vleft > 0 && b->count > 2500 && s_flip_no > 8000
+            && b->texture && b->texture->offset >= 0x81C00000u) {
+            float gpuv[3][7];
+            GLint en3 = 0, loc = glGetAttribLocation(s_prog, "aRhw");
+            glGetVertexAttribiv(3, GL_VERTEX_ATTRIB_ARRAY_ENABLED, &en3);
+            glGetBufferSubData(GL_ARRAY_BUFFER, 0, sizeof gpuv, gpuv);
+            vleft--;
+            fprintf(stderr,
+                "  [VBOTRACE] flip=%u n=%u aRhwLoc=%d en3=%d CPU v0=(%.4g %.4g %.4g rhw=%.4g u=%.4g) GPU v0raw=(%.4g %.4g %.4g %.4g u=%.4g) v1raw=(%.4g %.4g %.4g %.4g)\n",
+                s_flip_no, b->count, (int)loc, (int)en3,
+                b->vertices[0].x, b->vertices[0].y, b->vertices[0].z,
+                b->vertices[0].rhw, b->vertices[0].u,
+                gpuv[0][0], gpuv[0][1], gpuv[0][2], gpuv[0][3], gpuv[0][5],
+                gpuv[1][0], gpuv[1][1], gpuv[1][2], gpuv[1][3]);
+        }
+    }
+    {
         /* RECOMP_GL_MID_PANEL=1: dump the target just before the
          * fullscreen additive quad (samples 804C8000) draws -- the
          * surface state after panel tiles, before the additive.
@@ -1415,19 +1571,24 @@ static void gl_draw(const Nv2aSurface *s, const Nv2aBatch *b)
              * before the title-texture and fullscreen-icon draws to
              * bracket the painters between blit and flip end. */
             static int tdone;
-            static struct { uint32_t off; const char *path; int done; } trigs[4] = {
+            static struct { uint32_t off; const char *path; int done; } trigs[5] = {
                 { 0x8118A000u, "/tmp/hr-investigate/at_tiles.bmp", 0 },
+                { 0x811BB000u, "/tmp/hr-investigate/at_center.bmp", 0 },
                 { 0x80B37000u, "/tmp/hr-investigate/at_title.bmp", 0 },
                 { 0x81149000u, "/tmp/hr-investigate/at_icon.bmp", 0 },
                 { 0x804C8000u, "/tmp/hr-investigate/at_additive.bmp", 0 },
             };
             int ti;
             if (mp2 && b->texture && s_flip_no > 4000 && s->width == 1280) {
-                for (ti = 0; ti < 4; ti++) {
-                    if (!trigs[ti].done && b->texture->offset == trigs[ti].off) {
-                        trigs[ti].done = 1;
-                        dump_fbo_file(s_fbo, s_fbo_w, s_fbo_h, trigs[ti].path);
-                    }
+                for (ti = 0; ti < 5; ti++) {
+                    if (trigs[ti].done || b->texture->offset != trigs[ti].off)
+                        continue;
+                    /* Icon trigger: only the stretched fullscreen quad. */
+                    if (trigs[ti].off == 0x81149000u
+                        && !(b->count && b->vertices[0].x < 0.0f))
+                        continue;
+                    trigs[ti].done = 1;
+                    dump_fbo_file(s_fbo, s_fbo_w, s_fbo_h, trigs[ti].path);
                 }
             }
             if (mp2 && !tdone && b->texture
@@ -1473,7 +1634,7 @@ static void gl_draw(const Nv2aSurface *s, const Nv2aBatch *b)
                      * (steady RESUME/NEW GAME), so ranges survive the
                      * flip-count drift of replay/live navigation. */
                     if (s_flip_no >= want_flip && s_flip_no <= want_flip_end
-                        && title_seen_flip == s_flip_no - 1) {
+                        && title_seen_flip == s_flip_no - 1 && s_cyan_this_flip) {
                         char *tok = strtok(buf, ",");
                         while (tok) {
                             unsigned dn = (unsigned)atoi(tok);
@@ -1524,6 +1685,72 @@ static void gl_draw(const Nv2aSurface *s, const Nv2aBatch *b)
                         }
                         free(px);
                         (void)kk;
+                    }
+                }
+            }
+        }
+    }
+    /* RECOMP_GL_WATCH_CENTER=1: after each draw of a RESUME flip (the
+     * previous flip showed the resume title), read the surface centre
+     * texel and log transitions into the cyan clear colour. Pinpoints
+     * the exact draw that paints the panel interior. Diagnostic only:
+     * the readback syncs the pipeline, so this runs one flip at a time. */
+    {
+        static int watch = -1;
+        static int watch_flips;
+        if (watch < 0)
+            watch = getenv("RECOMP_GL_WATCH_CENTER") ? 1 : 0;
+        if (watch && s_was_resume_title && s->width == 1280
+            && s_cyan_this_flip && watch_flips < 6) {
+            static int was_cyan = -1;
+            static unsigned last_watch_flip = 0xFFFFFFFFu;
+            unsigned char px[4];
+            glFinish();
+            glBindFramebuffer(GL_FRAMEBUFFER, s_fbo);
+            glPixelStorei(GL_PACK_ALIGNMENT, 1);
+            glReadPixels((GLint)(s_fbo_w / 2), (GLint)(s_fbo_h / 2), 1, 1,
+                         GL_RGBA, GL_UNSIGNED_BYTE, px);
+            {
+                int cyan = (px[0] == 128 && px[1] == 255 && px[2] == 255);
+                if (s_flip_no != last_watch_flip) {
+                    last_watch_flip = s_flip_no;
+                    was_cyan = -1;
+                    watch_flips++;
+                }
+                if (was_cyan != cyan) {
+                    float lx = 0, hx = 0, ly = 0, hy = 0;
+                    uint32_t j;
+                    was_cyan = cyan;
+                    for (j = 0; j < b->count; j++) {
+                        if (!j || b->vertices[j].x < lx) lx = b->vertices[j].x;
+                        if (!j || b->vertices[j].x > hx) hx = b->vertices[j].x;
+                        if (!j || b->vertices[j].y < ly) ly = b->vertices[j].y;
+                        if (!j || b->vertices[j].y > hy) hy = b->vertices[j].y;
+                    }
+                    fprintf(stderr,
+                        "  [CENTER] flip=%u drawseq=%u %s px=(%u,%u,%u,%u)"
+                        " tex=%08X blend=%u %X/%X atest=%u/%u diff0=%08X"
+                        " uv0=(%g,%g) n=%u xy=(%.0f,%.0f)-(%.0f,%.0f)\n",
+                        s_flip_no, s_draw_seq, cyan ? "->CYAN" : "->scene",
+                        px[0], px[1], px[2], px[3],
+                        b->texture ? b->texture->offset : 0,
+                        r->blend_enable, r->blend_src, r->blend_dst,
+                        r->alpha_test_enable, r->alpha_ref,
+                        b->count ? b->vertices[0].diffuse : 0,
+                        b->count ? b->vertices[0].u : 0.0f,
+                        b->count ? b->vertices[0].v : 0.0f, b->count,
+                        lx, ly, hx, hy);
+                    if (cyan) {
+                        static int cdone;
+                        if (!cdone) {
+                            cdone = 1;
+                            fprintf(stderr, "  [CENTER] surf gw=%u gh=%u fbo=%ux%u va=%08X\n",
+                                    s_cur_surf ? s_cur_surf->gw : 0,
+                                    s_cur_surf ? s_cur_surf->gh : 0,
+                                    s_fbo_w, s_fbo_h, s_cur_surf_va);
+                            dump_fbo_file(s_fbo, s_fbo_w, s_fbo_h,
+                                          "/tmp/hr-investigate/center_cyan.bmp");
+                        }
                     }
                 }
             }
@@ -1680,6 +1907,16 @@ static void gl_flip(void)
 
     xbox_FramebufferWindowPresentRGBA(s_readback, w, h,
                                       s_frame_lw, s_frame_lh);
+    {
+        /* RECOMP_GL_TRACE_RESUME=1: arm the range trace at the first
+         * RESUME flip so a steady-state flip can be traced despite
+         * flip-count drift. Diagnostic only. */
+        static int tr_resume = -1;
+        if (tr_resume < 0)
+            tr_resume = getenv("RECOMP_GL_TRACE_RESUME") ? 1 : 0;
+        if (tr_resume && s_seen_resume_title && s_trace_from < 0)
+            s_trace_from = (int)s_flip_no;
+    }
     if (s_seen_resume_title && !s_was_resume_title)
         fprintf(stderr, "  [SCREEN] RESUME-GAME from flip %u\n", s_flip_no);
     else if (!s_seen_resume_title && s_was_resume_title)
@@ -1688,6 +1925,8 @@ static void gl_flip(void)
     s_seen_resume_title = 0;
     s_flip_no++;
     s_trace_draws = 0;
+    s_draw_seq = 0;
+    s_cyan_this_flip = 0;
 
     /* The menu's pause: this is the guest's own thread, so waiting here stops
      * the title at a frame boundary instead of letting it animate on behind

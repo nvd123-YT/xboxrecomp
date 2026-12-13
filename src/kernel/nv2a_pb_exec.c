@@ -811,10 +811,12 @@ static void current_surface(Nv2aSurface *out)
      * Xemu's clear): NV097 values are logical; the clip fallback
      * converts real clip coords back to logical. */
     if ((s_gpu.clear_rect_set & 3) == 3) {
-        uint32_t x0 = s_gpu.clear_rect_h & 0xFFFF;
-        uint32_t x1 = (s_gpu.clear_rect_h >> 16) + 1;
-        uint32_t y0 = s_gpu.clear_rect_v & 0xFFFF;
-        uint32_t y1 = (s_gpu.clear_rect_v >> 16) + 1;
+        /* NV_PGRAPH_CLEARRECTX/Y fields are 12 bits (Xemu masks
+         * 0xFFF / 0x0FFF0000); the top nibble is not part of the value. */
+        uint32_t x0 = s_gpu.clear_rect_h & 0xFFF;
+        uint32_t x1 = ((s_gpu.clear_rect_h >> 16) & 0xFFF) + 1;
+        uint32_t y0 = s_gpu.clear_rect_v & 0xFFF;
+        uint32_t y1 = ((s_gpu.clear_rect_v >> 16) & 0xFFF) + 1;
         out->clear_x = x0;
         out->clear_y = y0;
         out->clear_w = x1 > x0 ? x1 - x0 : 0;
@@ -1036,8 +1038,8 @@ static void clear_surface(uint32_t param)
                                 | ((s_gpu.clear_color >> 5) & 0x07E0)
                                 | ((s_gpu.clear_color >> 3) & 0x001F));
         if ((s_gpu.clear_rect_set & 3) == 3) {
-            x0 = s_gpu.clear_rect_h & 0xFFFF; x1 = (s_gpu.clear_rect_h >> 16) + 1;
-            y0 = s_gpu.clear_rect_v & 0xFFFF; y1 = (s_gpu.clear_rect_v >> 16) + 1;
+            x0 = s_gpu.clear_rect_h & 0xFFF; x1 = ((s_gpu.clear_rect_h >> 16) & 0xFFF) + 1;
+            y0 = s_gpu.clear_rect_v & 0xFFF; y1 = ((s_gpu.clear_rect_v >> 16) & 0xFFF) + 1;
         }
         if (x1 > sw) x1 = sw;
         if (y1 > sh) y1 = sh;
@@ -2019,18 +2021,20 @@ static int batch_is_ffp(void)
  * wrong rather than dark. */
 #define NV_LIGHTS 8
 
-/* RECOMP_STRIP_ALT_WINDING, off by default: emit every odd triangle of a
- * triangle strip with its first two vertices swapped, so all of a strip's
- * triangles wind the same way, as a strip does on hardware. Left alone the
- * executor emits (i, i+1, i+2) for every i, so a back end that culls or lights
- * two-sided from the winding drops or back-lights every second triangle. */
+/* Emit every odd triangle of a triangle strip with its first two
+ * vertices swapped, so all of a strip's triangles wind the same way,
+ * as a strip does on hardware. Left alone the executor emits
+ * (i, i+1, i+2) for every i, so a back end that culls drops every
+ * second triangle (Hit & Run living-room floor vanished in patches).
+ * The GL back end's front-face mapping is inverted to match (its VS
+ * y-flips). RECOMP_STRIP_ALT_WINDING=0 restores the old emission. */
 static int strip_alt_winding(void)
 {
     static int on = -1;
 
     if (on < 0) {
         const char *e = getenv("RECOMP_STRIP_ALT_WINDING");
-        on = e && strcmp(e, "0") != 0;
+        on = !(e && strcmp(e, "0") == 0);
     }
     return on;
 }
@@ -2206,6 +2210,17 @@ static void texture_generation(uint32_t index, Nv2aVshOutput *out)
                 for (k = 0; k < 2; k++)
                     s[k] = (len > 1e-8f ? r[k] / len : 0.0f) + 0.5f;
                 known = 1;
+            }
+            {
+                static int tglog;
+                if (tglog < 10) {
+                    tglog++;
+                    fprintf(stderr, "  [TEXGEN] stage %u coord %u mode=%08X -> %g (was %g)\n",
+                            st, i, mode[i],
+                            mode[i] == TEXGEN_NORMAL ? n[i]
+                            : mode[i] == TEXGEN_REFLECTION ? r[i] : s[i],
+                            out->tex[st][i]);
+                }
             }
             out->tex[st][i] = mode[i] == TEXGEN_NORMAL ? n[i]
                             : mode[i] == TEXGEN_REFLECTION ? r[i] : s[i];
@@ -3579,12 +3594,20 @@ static void raster_xf_triangle(const Nv2aVshOutput *va, const Nv2aVshOutput *vb,
  * into a point. Everything else the vertex carries -- colours, fog, texture
  * coordinates -- is linear in clip space and is interpolated directly.
  *
- * The polygon is clipped against w = NV_CLIP_W and then the near plane
- * z = 0 (Sutherland-Hodgman), divided back by w, and fanned. The near plane
- * is screen z = the viewport's z offset (s_xf_o[2], 0 for D3D). Clipping at
- * w alone let geometry between the eye and the near plane through at huge
- * screen coordinates: torn streaks at the frame's edges. RECOMP_CLIP_NEAR_Z=0
- * clips at w only.
+ * The polygon is clipped against w = NV_CLIP_W (Sutherland-Hodgman),
+ * divided back by w, and fanned. A second clip against the near plane
+ * z = the viewport's z offset (s_xf_o[2], 0 for D3D) is available with
+ * RECOMP_CLIP_NEAR_Z=1 but off by default: s_xf_o[2] comes from constant
+ * c[59], which fixed-function batches do not reliably carry (their z is
+ * already in depth-buffer fixed-point units), so the plane sits at the
+ * wrong z and every triangle crossing it gets field interpolation for a
+ * clip point that is not on the triangle -- ground textures swim as the
+ * camera moves (Hit & Run, worst at the bottom of the screen where road
+ * geometry constantly crosses the near plane). The GL back end clips
+ * against its frustum itself, and our varyings (uv*rhw, rhw) are exactly
+ * the quantities linear in screen space, so its clip-point interpolation
+ * stays perspective-correct; the executor only needs the w plane to keep
+ * behind-the-eye geometry from wrapping.
  * ponytail: near planes only; x/y/far fall to the rasteriser's bounds
  * check, which is correct, just slower for huge off-screen triangles. */
 #define NV_CLIP_W 1e-3f
@@ -3648,6 +3671,17 @@ static int xf_clip_poly(const Nv2aVshOutput *in, int n, int pl,
                 v->pos[3] = NV_CLIP_W;
             else
                 v->pos[2] = s_xf_o[2] * v->pos[3];
+            {
+                static int cliplog;
+                if (pl == 1 && cliplog < 8) {
+                    cliplog++;
+                    fprintf(stderr,
+                        "  [CLIP1] p(pos2=%.4g w=%.4g uv=%.4g) q(pos2=%.4g w=%.4g uv=%.4g) -> v(pos2=%.4g w=%.4g uv=%.4g) sw=%.4g tw=%.4g\n",
+                        p->pos[2], p->pos[3], p->tex[0][0],
+                        q->pos[2], q->pos[3], q->tex[0][0],
+                        v->pos[2], v->pos[3], v->tex[0][0], sw, tw);
+                }
+            }
         }
     }
     return m;
@@ -3663,7 +3697,7 @@ static void raster_xf_clipped(const Nv2aVshOutput *a, const Nv2aVshOutput *b,
 
     if (near_z < 0) {
         const char *e = getenv("RECOMP_CLIP_NEAR_Z");
-        near_z = !(e && e[0] == '0');
+        near_z = (e && e[0] != '0') ? 1 : 0;   /* off by default, see above */
     }
     planes = near_z ? 2 : 1;
     in[0] = a; in[1] = b; in[2] = c;
@@ -3761,6 +3795,19 @@ static void xf_set_viewport(void)
     s_xf_o[0] = of[0] * s_gpu.aa_sx;
     s_xf_o[1] = of[1] * s_gpu.aa_sy;
     s_xf_o[2] = of[2];
+    {
+        static float last_o2 = -12345.0f;
+        static int o2log;
+        if (of[2] != last_o2 && o2log < 20) {
+            last_o2 = of[2];
+            o2log++;
+            fprintf(stderr, "  [CLIP] viewport o=(%g %g %g) c58=(%g %g %g) prog=%d ffp=%d\n",
+                    of[0], of[1], of[2],
+                    nv2a_vsh_constant(58)[0], nv2a_vsh_constant(58)[1],
+                    nv2a_vsh_constant(58)[2],
+                    batch_uses_program(), batch_is_ffp());
+        }
+    }
 }
 
 static void raster_batch_program(void)
