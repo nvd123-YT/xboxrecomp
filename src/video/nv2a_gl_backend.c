@@ -931,13 +931,16 @@ static void gl_draw(const Nv2aSurface *s, const Nv2aBatch *b)
                     seen[nseen++] = off;
             }
         }
-        if (fresh && (int)s_flip_no >= s_trace_new_after
-                && s_trace_frames < 300)
+        if (fresh && (int)s_flip_no >= s_trace_new_after) {
             s_trace_from = (int)s_flip_no;   /* arm the range trace here */
+            s_trace_frames = 0;              /* each new texture re-arms */
+        }
     }
+    {
+        int trace_cap = (s_trace_frame < 0 && s_trace_new_after >= 0) ? 30 : 300;
     if (((s_trace_frame >= 0 && (int)s_flip_no == s_trace_frame)
             || (s_trace_from >= 0 && (int)s_flip_no >= s_trace_from
-                && s_trace_frames < 300))
+                && s_trace_frames < trace_cap))
             && s_trace_draws < 1000000) {
         if (s_trace_from >= 0 && (int)s_flip_no >= s_trace_from
                 && s_trace_draws == 0)
@@ -957,7 +960,7 @@ static void gl_draw(const Nv2aSurface *s, const Nv2aBatch *b)
         }
         fprintf(stderr, "[GLTRACE] flip=%u #%u n=%u xy=(%.0f,%.0f)-(%.0f,%.0f)"
                 " z=(%g,%g) rhw=(%g,%g) surf=%ux%u"
-                " tex=%s %08X %ux%u fmt=%02X uv0=%.1f,%.1f blend=%u %X/%X"
+                " tex=%s %08X %ux%u fmt=%02X filt=%08X uv0=%.1f,%.1f blend=%u %X/%X"
                 " atest=%u/%u ztest=%u zfunc=%X zwrite=%u cull=%u/%X/%X sten=%u/%X/%u/%X"
                 " mask=%08X count=%u\n",
                 s_flip_no, s_trace_draws, b->count, lo_x, lo_y, hi_x, hi_y,
@@ -967,6 +970,7 @@ static void gl_draw(const Nv2aSurface *s, const Nv2aBatch *b)
                 b->texture ? b->texture->width : 0,
                 b->texture ? b->texture->height : 0,
                 b->texture ? b->texture->color : 0,
+                b->texture ? b->texture->filter : 0,
                 b->texture ? b->vertices[0].u : 0.0f,
                 b->texture ? b->vertices[0].v : 0.0f,
                 r->blend_enable, r->blend_src, r->blend_dst,
@@ -976,6 +980,7 @@ static void gl_draw(const Nv2aSurface *s, const Nv2aBatch *b)
                 r->stencil_enable, r->stencil_func, r->stencil_ref, r->stencil_func_mask,
                 r->color_mask, b->count);
         s_trace_draws++;
+    }
     }
 
     /* Depth values arrive either already in [0,1] (vertex shaders have
