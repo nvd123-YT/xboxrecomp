@@ -91,7 +91,7 @@ static GLuint s_copy_fbo, s_copy_tex;
 static uint32_t s_copy_w, s_copy_h;
 
 static GLint s_u_size, s_u_z, s_u_tex, s_u_tex_size, s_u_use_tex,
-             s_u_alpha_test, s_u_alpha_ref, s_u_force_white, s_u_force_uv;
+             s_u_alpha_test, s_u_alpha_ref, s_u_force_white, s_u_force_uv, s_u_affine_uv;
 
 static uint8_t *s_readback;
 static size_t   s_readback_cap;
@@ -144,11 +144,12 @@ static const char *FS =
 "uniform float uAlphaRef;\n"
 "uniform float uForceWhite;\n"
 "uniform float uForceUV;\n"
+"uniform float uAffineUV;\n"
 "out vec4 oColor;\n"
 "void main() {\n"
 "    vec4 t = vec4(1.0);\n"
 "    if (uUseTex != 0)\n"
-"        t = texture(uTex, uForceUV != 0.0 ? vec2(0.5) : (vRhw != 0.0 ? (vUVw / vRhw) : vUV) / uTexSize);\n"
+"        t = texture(uTex, uForceUV != 0.0 ? vec2(0.5) : (uAffineUV != 0.0 ? vUV : (vRhw != 0.0 ? (vUVw / vRhw) : vUV)) / uTexSize);\n"
 "    vec4 c = vColor * t;\n"
     "    if (uForceWhite != 0.0) c = t;\n"
 "    if (uAlphaTest != 0 && c.a < uAlphaRef)\n"
@@ -247,6 +248,7 @@ static int init_context(void)
     s_u_alpha_test = glGetUniformLocation(s_prog, "uAlphaTest");
     s_u_force_white = glGetUniformLocation(s_prog, "uForceWhite");
     s_u_force_uv = glGetUniformLocation(s_prog, "uForceUV");
+    s_u_affine_uv = glGetUniformLocation(s_prog, "uAffineUV");
     s_u_alpha_ref  = glGetUniformLocation(s_prog, "uAlphaRef");
 
     glGenVertexArrays(1, &s_vao);
@@ -633,10 +635,28 @@ static GLuint texture_for(const Nv2aTexture *t)
                         t->addr_v == 1 ? GL_REPEAT :
                         t->addr_v == 2 ? GL_MIRRORED_REPEAT : GL_CLAMP_TO_EDGE);
         {
+            /* NV097 filter word: MAG_FILTER bits 8-15, MIN_FILTER
+             * bits 16-23, GL enumerants. Mipmapped min filters need
+             * a mip chain: generate from level 0 (the guest's own
+             * chain is not decoded). Without this, minification was
+             * NEAREST on level 0 -- distant textures crawled and
+             * shimmered as "warping" whenever the camera moved. */
             uint32_t minf = (t->filter >> 16) & 0xFF;
-            GLint f = (minf == 0x2601) ? GL_LINEAR : GL_NEAREST;
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, f);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, f);
+            uint32_t magf = (t->filter >> 8) & 0xFF;
+            GLint fmin;
+            switch (minf) {
+            case 0x2700: fmin = GL_NEAREST_MIPMAP_NEAREST; break;
+            case 0x2701: fmin = GL_LINEAR_MIPMAP_NEAREST; break;
+            case 0x2702: fmin = GL_NEAREST_MIPMAP_LINEAR; break;
+            case 0x2703: fmin = GL_LINEAR_MIPMAP_LINEAR; break;
+            case 0x2601: fmin = GL_LINEAR; break;
+            default:     fmin = GL_NEAREST; break;
+            }
+            if (fmin >= GL_NEAREST_MIPMAP_NEAREST && fmin <= GL_LINEAR_MIPMAP_LINEAR)
+                glGenerateMipmap(GL_TEXTURE_2D);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, fmin);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER,
+                            magf == 0x2601 ? GL_LINEAR : GL_NEAREST);
         }
         return e->id;
     }
@@ -838,20 +858,23 @@ static void gl_draw(const Nv2aSurface *s, const Nv2aBatch *b)
         float lo_x = b->vertices[0].x, hi_x = lo_x;
         float lo_y = b->vertices[0].y, hi_y = lo_y;
         float lo_z = b->vertices[0].z, hi_z = lo_z;
+        float lo_rhw = b->vertices[0].rhw, hi_rhw = lo_rhw;
         for (i = 1; i < b->count; i++) {
             float x = b->vertices[i].x, y = b->vertices[i].y;
             if (x < lo_x) lo_x = x; if (x > hi_x) hi_x = x;
             if (y < lo_y) lo_y = y; if (y > hi_y) hi_y = y;
             if (b->vertices[i].z < lo_z) lo_z = b->vertices[i].z;
             if (b->vertices[i].z > hi_z) hi_z = b->vertices[i].z;
+            if (b->vertices[i].rhw < lo_rhw) lo_rhw = b->vertices[i].rhw;
+            if (b->vertices[i].rhw > hi_rhw) hi_rhw = b->vertices[i].rhw;
         }
         fprintf(stderr, "[GLTRACE] flip=%u #%u n=%u xy=(%.0f,%.0f)-(%.0f,%.0f)"
-                " z=(%g,%g) surf=%ux%u"
+                " z=(%g,%g) rhw=(%g,%g) surf=%ux%u"
                 " tex=%s %08X %ux%u fmt=%02X uv0=%.1f,%.1f blend=%u %X/%X"
                 " atest=%u/%u ztest=%u zfunc=%X zwrite=%u cull=%u/%X/%X sten=%u/%X/%u/%X"
                 " mask=%08X count=%u\n",
                 s_flip_no, s_trace_draws, b->count, lo_x, lo_y, hi_x, hi_y,
-                lo_z, hi_z, s->width, s->height,
+                lo_z, hi_z, lo_rhw, hi_rhw, s->width, s->height,
                 b->texture ? "on" : "off",
                 b->texture ? b->texture->offset : 0,
                 b->texture ? b->texture->width : 0,
@@ -906,6 +929,8 @@ static void gl_draw(const Nv2aSurface *s, const Nv2aBatch *b)
                         getenv("RECOMP_GL_FORCE_WHITE") ? 1.0f : 0.0f);
             glUniform1f(s_u_force_uv,
                         getenv("RECOMP_GL_FORCE_UV") ? 1.0f : 0.0f);
+            glUniform1f(s_u_affine_uv,
+                        getenv("RECOMP_GL_AFFINE_UV") ? 1.0f : 0.0f);
         }
         (void)no_blend; (void)no_depth; (void)no_stencil; (void)no_atest; (void)no_tex;
     }
