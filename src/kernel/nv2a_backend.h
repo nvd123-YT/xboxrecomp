@@ -28,7 +28,6 @@
 #define NV2A_BACKEND_H
 
 #include <stdint.h>
-#include "nv2a_combiner.h"
 
 /* The colour surface being drawn into, in real (anti-aliased) pixels.
  * aa_sx/aa_sy give the anti-aliasing factor, so width/aa_sx is the logical
@@ -41,9 +40,7 @@ typedef struct {
     uint32_t aa_sx, aa_sy;      /* 1 or 2 each */
 } Nv2aSurface;
 
-/* A texture as the title programmed it. uv in Nv2aVertex are in texels.
- * (tc[] below carries all four stages' full xyzw texcoords, in texels
- * for xy like u/v; z/w pass through unscaled.) */
+/* A texture as the title programmed it. uv in Nv2aVertex are in texels. */
 typedef struct {
     uint32_t offset;            /* guest address of texel (0,0) */
     uint32_t width, height;
@@ -66,11 +63,6 @@ typedef struct {
     float    rhw;               /* 1/w, 1 for pre-transformed batches */
     uint32_t diffuse;           /* 0xAARRGGBB */
     float    u, v;              /* texels */
-    /* Xemu-model additions (appended; older back ends ignore them):
-     * full texcoords of stages 0-3, specular colour, fog factor. */
-    float    tc[4][4];          /* stage texcoords xyzw (xy in texels) */
-    uint32_t d1;                /* specular 0xAARRGGBB */
-    float    fog;               /* fog factor 0..1 (1 = no fog) */
 } Nv2aVertex;
 
 /* Render state as the title set it, in NV2A's own (OpenGL) enum values:
@@ -85,7 +77,6 @@ typedef struct {
     float    poly_offset_factor, poly_offset_units;  /* SCALE_FACTOR / BIAS (depth units) */
     uint32_t z_perspective;                          /* SET_CONTROL0 Z_PERSPECTIVE_ENABLE:
                                                         depth interpolates as w, not z/w */
-    float    fog_r, fog_g, fog_b;                    /* SET_FOG_COLOR unpacked */
     uint32_t color_mask;
     uint32_t cull_enable, cull_face, front_face;
     uint32_t zeta_va;                                    /* 0: no depth surface */
@@ -103,15 +94,8 @@ typedef struct {
 typedef struct {
     const Nv2aVertex  *vertices;    /* triangle list: count is a multiple of 3 */
     uint32_t           count;
-    const Nv2aTexture *texture;     /* stage 0 (compat), NULL if none */
+    const Nv2aTexture *texture;     /* NULL: untextured */
     const Nv2aRenderState *state;
-    /* Xemu-model additions: all four stages + register combiner state.
-     * stages[st] NULL when that stage has no usable texture. rc is the
-     * executor's combiner snapshot, valid for the duration of draw(). */
-    const Nv2aTexture *stages[4];
-    const Nv2aCombiner *rc;
-    int                use_combiner;  /* title programmed combiners (rc_seen) */
-    uint32_t           clip_plane_mode;
 } Nv2aBatch;
 
 typedef struct {

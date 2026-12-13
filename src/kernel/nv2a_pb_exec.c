@@ -826,9 +826,6 @@ static void current_render_state(Nv2aRenderState *r)
     r->poly_offset_factor = reg_f(0x0384);
     r->poly_offset_units  = reg_f(0x0388);
     r->z_perspective = (s_reg[0x0290 / 4] >> 16) & 1;   /* SET_CONTROL0 (NV097 0x290) */
-    r->fog_r = (float)(s_gpu.fog_color & 0xFF) / 255.0f;
-    r->fog_g = (float)((s_gpu.fog_color >> 8) & 0xFF) / 255.0f;
-    r->fog_b = (float)((s_gpu.fog_color >> 16) & 0xFF) / 255.0f;
     r->depth_test_enable = s_gpu.depth_test;
     r->depth_func        = s_gpu.depth_func;
     r->depth_write       = s_gpu.depth_mask;
@@ -2375,12 +2372,9 @@ static Nv2aVertex *backend_slot(void)
     return &s_bverts[s_bcount];
 }
 
-static float fog_factor(float d);   /* defined with the rasteriser below */
-
 static void backend_from_xf(const Nv2aVshOutput *v, Nv2aVertex *o)
 {
     float su = 1.0f, sv = 1.0f;
-    int st;
 
     if (tex_size_from_format(s_gpu.texs[0].color)) {
         su = (float)s_gpu.texs[0].width;
@@ -2393,23 +2387,6 @@ static void backend_from_xf(const Nv2aVshOutput *v, Nv2aVertex *o)
     o->diffuse = pack_color(v->d0);
     o->u = v->tex[0][0] * su;
     o->v = v->tex[0][1] * sv;
-    o->d1 = pack_color(v->d1);
-    o->fog = fog_factor(v->fog[0]);
-    /* Full stage texcoords: xy scaled to texels for swizzled stages
-     * (stage 0 already in u/v above), z/w raw. B0/B1 (two-sided back
-     * colours) are not carried: the combiner's v1 is d1 here, as the
-     * CPU rasteriser's back-face path is a separate concern. */
-    for (st = 0; st < 4; st++) {
-        float s2 = 1.0f, t2 = 1.0f;
-        if (tex_size_from_format(s_gpu.texs[st].color)) {
-            s2 = (float)s_gpu.texs[st].width;
-            t2 = (float)s_gpu.texs[st].height;
-        }
-        o->tc[st][0] = v->tex[st][0] * s2;
-        o->tc[st][1] = v->tex[st][1] * t2;
-        o->tc[st][2] = v->tex[st][2];
-        o->tc[st][3] = v->tex[st][3];
-    }
 }
 
 /* `textured`: the batch carried texture coordinates, so the bound texture is
@@ -2418,10 +2395,8 @@ static void backend_flush(int textured)
 {
     Nv2aSurface surf;
     Nv2aRenderState rs;
-    static Nv2aTexture stage_tex[4];   /* flush runs on the NV2A thread */
-    Nv2aTexture *tex = &stage_tex[0];
+    Nv2aTexture tex;
     Nv2aBatch batch;
-    int st;
 
     if (!s_bcount)
         return;
@@ -2431,49 +2406,33 @@ static void backend_flush(int textured)
     batch.count = s_bcount;
     batch.texture = NULL;
     batch.state = &rs;
-    for (st = 0; st < 4; st++)
-        batch.stages[st] = NULL;
-    batch.rc = &s_gpu.rc;
-    batch.use_combiner = s_gpu.rc_seen;
-    batch.clip_plane_mode = s_gpu.clip_plane_mode;
-    if (textured) {
-        for (st = 0; st < 4; st++) {
-            const Texture *gt = &s_gpu.texs[st];
-            Nv2aTexture *bt = &stage_tex[st];
-            if (!gt->valid)
-                continue;
-            bt->offset = gt->offset;
-            bt->width  = gt->width;
-            bt->height = gt->height;
-            bt->pitch  = gt->pitch;
-            bt->color  = gt->color;
-            bt->addr_u = gt->addr_u;
-            bt->addr_v = gt->addr_v;
-            bt->palette = gt->palette;
-            bt->levels = gt->pitch ? 1 : gt->levels;
-            bt->filter = gt->filter;
-            bt->aniso = gt->aniso;
-            bt->min_lod = gt->min_lod;
-            bt->max_lod = gt->max_lod;
-            bt->border = gt->border;
-            batch.stages[st] = bt;
-        }
-    }
     if (textured && s_gpu.texs[0].valid) {
-        batch.texture = tex;
+        tex.offset = s_gpu.texs[0].offset;
+        tex.width  = s_gpu.texs[0].width;
+        tex.height = s_gpu.texs[0].height;
+        tex.pitch  = s_gpu.texs[0].pitch;
+        tex.color  = s_gpu.texs[0].color;
+        tex.addr_u = s_gpu.texs[0].addr_u;
+        tex.addr_v = s_gpu.texs[0].addr_v;
+        tex.palette = s_gpu.texs[0].palette;
+        tex.levels = s_gpu.texs[0].pitch ? 1 : s_gpu.texs[0].levels;
+        tex.filter = s_gpu.texs[0].filter;
+        tex.aniso = s_gpu.texs[0].aniso;
+        tex.min_lod = s_gpu.texs[0].min_lod;
+        tex.max_lod = s_gpu.texs[0].max_lod;
+        tex.border = s_gpu.texs[0].border;
+        batch.texture = &tex;
         {
             /* Bordered and cube stage-0 textures: the back end gets
              * neither flag (Xemu handles both; we decode as a plain
              * 2D texture). Log bounded so a title using them says so. */
-            static unsigned feat_logs, proj_logs;
+            static unsigned feat_logs;
             uint32_t stage_mode = (s_gpu.rc.stage_program >> 0) & 0x1F;
             int depth_tex = s_gpu.texs[0].color == 0x2A || s_gpu.texs[0].color == 0x2E
                          || s_gpu.texs[0].color == 0x2C || s_gpu.texs[0].color == 0x30;
-            int projective = stage_mode == 1 || stage_mode == 2;
-            if (projective) proj_logs++;
             if (feat_logs < 20 && (s_gpu.texs[0].border_color || s_gpu.texs[0].cube
-                    || stage_mode == 3 || depth_tex
-                    || (projective && proj_logs <= 2))) {
+                    || stage_mode == 1 || stage_mode == 2 || stage_mode == 3
+                    || depth_tex)) {
                 feat_logs++;
                 fprintf(stderr, "  [TEXFEAT] %s mode=%u tex %08X %ux%u fmt %02X\n",
                         s_gpu.texs[0].cube ? "cube"
@@ -2482,7 +2441,7 @@ static void backend_flush(int textured)
                         : (stage_mode == 1 || stage_mode == 2) ? "projective"
                         : "bordered",
                         stage_mode,
-                        tex->offset, tex->width, tex->height, tex->color);
+                        tex.offset, tex.width, tex.height, tex.color);
             }
         }
     }
@@ -2523,7 +2482,6 @@ static void raster_indexed(uint32_t i0, uint32_t i1, uint32_t i2, uint32_t argb)
         if (!o)
             return;
         for (k = 0; k < 3; k++) {
-            int st;
             o[k].x = p[k][0];
             o[k].y = p[k][1];
             o[k].z = p[k][2];
@@ -2531,20 +2489,6 @@ static void raster_indexed(uint32_t i0, uint32_t i1, uint32_t i2, uint32_t argb)
             o[k].diffuse = vertex_color(ix[k]);
             o[k].u = textured ? uv[k][0] : 0.0f;
             o[k].v = textured ? uv[k][1] : 0.0f;
-            o[k].d1 = o[k].diffuse;   /* no specular stream here */
-            o[k].fog = 1.0f;          /* screen-space: unfogged */
-            o[k].tc[0][0] = o[k].u; o[k].tc[0][1] = o[k].v;
-            o[k].tc[0][2] = 0.0f; o[k].tc[0][3] = 1.0f;
-            for (st = 1; st < 4; st++) {
-                float tv[4] = {0.0f, 0.0f, 0.0f, 1.0f};
-                fetch_attr(&s_gpu.attr[9 + st], ix[k], tv);
-                if (tex_size_from_format(s_gpu.texs[st].color)) {
-                    tv[0] *= (float)s_gpu.texs[st].width;
-                    tv[1] *= (float)s_gpu.texs[st].height;
-                }
-                o[k].tc[st][0] = tv[0]; o[k].tc[st][1] = tv[1];
-                o[k].tc[st][2] = tv[2]; o[k].tc[st][3] = tv[3];
-            }
         }
         s_bcount += 3;
         return;

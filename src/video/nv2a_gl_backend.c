@@ -27,7 +27,6 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
-#include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -63,11 +62,8 @@ static uint32_t s_fbo_w, s_fbo_h;
  * then decoded black guest RAM -- leaving a black frame with only the
  * direct-to-display HUD visible. The s_fbo* globals mirror the slot most
  * recently bound, which is what flip presents. */
-typedef struct { uint32_t va, w, h, gw, gh, used, touched; GLuint fbo, tex, depth; } GlSurf;
-    /* used: last render-bind clock (cross-size blit direction);
-     * touched: last any use (render or sample) for eviction. */
-#define GL_SURF_MAX 16
-static GlSurf s_surfs[GL_SURF_MAX];
+typedef struct { uint32_t va, w, h, gw, gh, used; GLuint fbo, tex, depth; } GlSurf;
+static GlSurf s_surfs[8];
 static int    s_surf_count;
 static uint32_t s_surf_clock;
 static uint32_t s_cur_surf_va;
@@ -126,12 +122,6 @@ static const char *VS =
 "in vec4 aColor;\n"
 "in vec2 aUV;\n"
 "in float aRhw;\n"
-"in vec4 aTc0;\n"
-"in vec4 aTc1;\n"
-"in vec4 aTc2;\n"
-"in vec4 aTc3;\n"
-"in vec4 aD1;\n"
-"in float aFog;\n"
 "uniform vec2 uSize;\n"
 "uniform vec2 uZ;\n"          /* scale, offset: d = aPos.z * scale + offset */
 "uniform vec2 uAa;\n"         /* surface AA factor (logical -> real pixels) */
@@ -140,12 +130,6 @@ static const char *VS =
 "out vec2 vUV;\n"
 "out vec2 vUVw;\n"
 "out float vRhw;\n"
-"out vec4 vTc0w;\n"
-"out vec4 vTc1w;\n"
-"out vec4 vTc2w;\n"
-"out vec4 vTc3w;\n"
-"out vec4 vD1;\n"
-"out float vFog;\n"
 "void main() {\n"
 "    vec2 sp = aPos.xy;\n"
 "    if (uRound != 0.0) {\n"
@@ -160,12 +144,6 @@ static const char *VS =
 "    vUV = aUV;\n"
 "    vUVw = aUV * aRhw;\n"
 "    vRhw = aRhw;\n"
-"    vTc0w = aTc0 * aRhw;\n"
-"    vTc1w = aTc1 * aRhw;\n"
-"    vTc2w = aTc2 * aRhw;\n"
-"    vTc3w = aTc3 * aRhw;\n"
-"    vD1 = aD1.bgra;\n"
-"    vFog = aFog;\n"
 "}\n";
 
 static const char *FS =
@@ -210,425 +188,6 @@ static GLuint compile_shader(GLenum type, const char *src)
         return 0;
     }
     return sh;
-}
-
-/* ── Generated combiner programs (Xemu psh.c model) ─────────────────
- * The executor's register-combiner state is unrolled into a
- * specialised fragment shader per state (baked ICW/OCW/factors,
- * stage fetches by SHADER_STAGE_PROGRAM mode), cached by hash --
- * the same program nv2a_combiner.c evaluates on the CPU, in GLSL.
- * RECOMP_GL_SIMPLE_PS=1 forces the simple stage-0 program. */
-typedef struct {
-    uint64_t hash;
-    GLuint prog;                    /* 0: compile failed, stay simple */
-    GLint u_size, u_z, u_aa, u_round, u_fog_color, u_alpha_test, u_alpha_ref;
-    GLint u_tex[4], u_tex_size[4];
-    uint32_t used;
-} GenProg;
-static GenProg s_gen[16];
-static uint32_t s_gen_clock;
-static GLuint s_white_tex;
-
-static uint64_t gen_hash(const Nv2aCombiner *rc, uint32_t clip_mode,
-                         uint32_t depth_mask)
-{
-    uint64_t h = 1469598103934665603ULL;
-    int i;
-    #define GH(x) do { h ^= (uint64_t)(x); h *= 1099511628211ULL; } while (0)
-    for (i = 0; i < 8; i++) {
-        GH(rc->color_icw[i]); GH(rc->alpha_icw[i]);
-        GH(rc->color_ocw[i]); GH(rc->alpha_ocw[i]);
-        GH(rc->factor0[i]);   GH(rc->factor1[i]);
-    }
-    GH(rc->final0); GH(rc->final1); GH(rc->final_c0); GH(rc->final_c1);
-    GH(rc->control); GH(rc->stage_program);
-    GH(clip_mode); GH(depth_mask);
-    #undef GH
-    return h;
-}
-
-static int gen_is_depth_fmt(uint32_t color)
-{
-    return color == 0x2A || color == 0x2E || color == 0x2C || color == 0x30;
-}
-
-/* Append helper for the generated source. */
-static char *gen_fail;    /* set on overflow */
-static void gen_add(char *buf, size_t cap, size_t *len, const char *fmt, ...)
-{
-    va_list ap;
-    int n;
-    if (gen_fail)
-        return;
-    va_start(ap, fmt);
-    n = vsnprintf(buf + *len, cap - *len, fmt, ap);
-    va_end(ap);
-    if (n < 0 || (size_t)n >= cap - *len) {
-        gen_fail = buf;
-        return;
-    }
-    *len += (size_t)n;
-}
-
-/* map_in/map_out as GLSL text (mirror nv2a_combiner.c). */
-static const char *GEN_HELPERS =
-"float map_in(float x, int byte) {\n"
-"    float p = x < 0.0 ? 0.0 : x;\n"
-"    int m = (byte >> 5) & 7;\n"
-"    if (m == 0) return p;\n"
-"    if (m == 1) return 1.0 - clamp(x, 0.0, 1.0);\n"
-"    if (m == 2) return 2.0 * p - 1.0;\n"
-"    if (m == 3) return -2.0 * p + 1.0;\n"
-"    if (m == 4) return p - 0.5;\n"
-"    if (m == 5) return -p + 0.5;\n"
-"    if (m == 6) return x;\n"
-"    return -x;\n"
-"}\n"
-"float map_out(float x, int mapping) {\n"
-"    if (mapping == 8) return x - 0.5;\n"
-"    if (mapping == 16) return x * 2.0;\n"
-"    if (mapping == 24) return (x - 0.5) * 2.0;\n"
-"    if (mapping == 32) return x * 4.0;\n"
-"    if (mapping == 48) return x * 0.5;\n"
-"    return x;\n"
-"}\n";
-
-/* One RGB input read: vec3 var = map_in(R[reg].comp, byte) per comp.
- * Alpha bit in the byte reads .a for every component (nv2a_combiner). */
-static void gen_read_rgb(char *buf, size_t cap, size_t *len, const char *var,
-                         uint32_t byte)
-{
-    const char *c[3] = { "x", "y", "z" };
-    int i;
-    gen_add(buf, cap, len, "vec3 %s = vec3(", var);
-    for (i = 0; i < 3; i++)
-        gen_add(buf, cap, len, "%smap_in(R[%u].%s, %d)",
-                i ? ", " : "", byte & 0xF, (byte & 0x10) ? "a" : c[i],
-                (int)byte);
-    gen_add(buf, cap, len, ");\n");
-}
-
-static void gen_read_alpha(char *buf, size_t cap, size_t *len, const char *var,
-                           uint32_t byte)
-{
-    gen_add(buf, cap, len, "float %s = map_in(R[%u].%s, %d);\n", var,
-            byte & 0xF, (byte & 0x10) ? "a" : "b", (int)byte);
-}
-
-static void gen_unpack(char *buf, size_t cap, size_t *len, uint32_t argb)
-{
-    gen_add(buf, cap, len, "vec4(%g, %g, %g, %g)",
-            ((argb >> 16) & 0xFF) / 255.0f, ((argb >> 8) & 0xFF) / 255.0f,
-            (argb & 0xFF) / 255.0f, ((argb >> 24) & 0xFF) / 255.0f);
-}
-
-/* Build the fragment source for one combiner state. Returns NULL on
- * overflow (caller falls back to the simple program). */
-static const char *gen_build_source(const Nv2aCombiner *rc,
-                                    uint32_t clip_mode, uint32_t depth_mask)
-{
-    static char *buf;
-    static size_t cap;
-    size_t len = 0;
-    uint32_t n = rc->control & 0xFF, flags = rc->control >> 8, s;
-    int st;
-    if (!buf) {
-        cap = 1 << 16;
-        buf = (char *)malloc(cap);
-        if (!buf)
-            return NULL;
-    }
-    gen_fail = NULL;
-    if (n > 8)
-        n = 8;
-    gen_add(buf, cap, &len,
-            "#version 150 core\n"
-            "in vec4 vColor;\n"
-            "in vec4 vD1;\n"
-            "in float vFog;\n"
-            "in vec4 vTc0w;\n"
-            "in vec4 vTc1w;\n"
-            "in vec4 vTc2w;\n"
-            "in vec4 vTc3w;\n"
-            "in float vRhw;\n"
-            "uniform sampler2D uTex0;\n"
-            "uniform sampler2D uTex1;\n"
-            "uniform sampler2D uTex2;\n"
-            "uniform sampler2D uTex3;\n"
-            "uniform vec2 uTexSize0;\n"
-            "uniform vec2 uTexSize1;\n"
-            "uniform vec2 uTexSize2;\n"
-            "uniform vec2 uTexSize3;\n"
-            "uniform vec3 uFogColor;\n"
-            "uniform int uAlphaTest;\n"
-            "uniform float uAlphaRef;\n"
-            "out vec4 oColor;\n");
-    gen_add(buf, cap, &len, "%s", GEN_HELPERS);
-    gen_add(buf, cap, &len, "void main() {\n");
-    /* Stage fetches. */
-    for (st = 0; st < 4; st++) {
-        uint32_t mode = (rc->stage_program >> (st * 5)) & 0x1F;
-        gen_add(buf, cap, &len, "vec4 tc%d = vRhw != 0.0 ? vTc%dw / vRhw : vTc%dw;\n",
-                st, st, st);
-        if (mode == 0) {
-            gen_add(buf, cap, &len, "vec4 t%d = vec4(0.0, 0.0, 0.0, 1.0);\n", st);
-        } else if (mode == 1 || mode == 2) {
-            gen_add(buf, cap, &len,
-                    "float q%d = tc%d.w != 0.0 ? tc%d.w : 1.0;\n"
-                    "vec4 t%d = texture(uTex%d, (tc%d.xy / q%d) / uTexSize%d);\n",
-                    st, st, st, st, st, st, st, st);
-            if (depth_mask & (1u << st))
-                gen_add(buf, cap, &len,
-                        "t%d = vec4(tc%d.z / q%d <= t%d.r ? 1.0 : 0.0, t%d.gba);\n",
-                        st, st, st, st, st);
-        } else if (mode == 3) {
-            /* Cubemap face select (mirrors rc_stage_fetch); samples
-             * the stage texture as 2D -- cube uploads are a TODO if
-             * a title actually binds cube textures here. */
-            gen_add(buf, cap, &len,
-                    "vec2 cuv%d;\n"
-                    "{\n"
-                    "    float ax = abs(tc%d.x), ay = abs(tc%d.y), az = abs(tc%d.z);\n"
-                    "    float ma, s_c, t_c;\n"
-                    "    if (ax >= ay && ax >= az) { ma = ax; s_c = tc%d.x > 0.0 ? -tc%d.z : tc%d.z; t_c = -tc%d.y; }\n"
-                    "    else if (ay >= az) { ma = ay; s_c = tc%d.x; t_c = tc%d.y > 0.0 ? tc%d.z : -tc%d.z; }\n"
-                    "    else { ma = az; s_c = tc%d.z > 0.0 ? tc%d.x : -tc%d.x; t_c = -tc%d.y; }\n"
-                    "    if (ma == 0.0) ma = 1.0;\n"
-                    "    cuv%d = vec2((s_c / ma + 1.0) * 0.5, (t_c / ma + 1.0) * 0.5);\n"
-                    "}\n"
-                    "vec4 t%d = texture(uTex%d, cuv%d);\n",
-                    st, st, st, st, st, st, st, st, st, st, st, st, st, st, st, st);
-        } else if (mode == 4) {
-            gen_add(buf, cap, &len, "vec4 t%d = clamp(tc%d, 0.0, 1.0);\n", st, st);
-        } else if (mode == 5) {
-            int j;
-            gen_add(buf, cap, &len, "vec4 t%d = vec4(0.0);\n", st);
-            gen_add(buf, cap, &len, "if (");
-            for (j = 0; j < 4; j++) {
-                int ge = (clip_mode >> (st * 4 + j)) & 1;
-                gen_add(buf, cap, &len, "%stc%d.%s %s 0.0",
-                        j ? " || " : "", st, "xyzw"[j], ge ? "<" : ">=");
-            }
-            gen_add(buf, cap, &len, ") discard;\n");
-        } else {
-            gen_add(buf, cap, &len, "vec4 t%d = vec4(0.0);\n", st);
-        }
-    }
-    /* Register file preset. */
-    gen_add(buf, cap, &len,
-            "vec4 R[16];\n"
-            "for (int i = 0; i < 16; i++) R[i] = vec4(0.0);\n"
-            "R[3] = vec4(uFogColor, vFog);\n"
-            "R[4] = vColor;\n"
-            "R[5] = vD1;\n"
-            "R[8] = t0; R[9] = t1; R[10] = t2; R[11] = t3;\n"
-            "R[12].a = %s;\n",
-            (rc->stage_program & 0x1F) ? "t0.a" : "1.0");
-    /* Generic stages. Each in its own scope: the temp names repeat. */
-    for (s = 0; s < n; s++) {
-        uint32_t icw = rc->color_icw[s], ocw = rc->color_ocw[s];
-        uint32_t aicw = rc->alpha_icw[s], aocw = rc->alpha_ocw[s];
-        uint32_t fl = ocw >> 12, afl = aocw >> 12;
-        gen_add(buf, cap, &len, "{\n");
-        gen_add(buf, cap, &len, "R[1] = ");
-        gen_unpack(buf, cap, &len, rc->factor0[(flags & 0x010) ? s : 0]);
-        gen_add(buf, cap, &len, ";\nR[2] = ");
-        gen_unpack(buf, cap, &len, rc->factor1[(flags & 0x100) ? s : 0]);
-        gen_add(buf, cap, &len, ";\n");
-        gen_add(buf, cap, &len,
-                "float muxcd = %s;\n",
-                (flags & 1) ? "(R[12].a >= 0.5 ? 1.0 : 0.0)"
-                            : "float(int(R[12].a * 255.0) & 1)");
-        gen_read_rgb(buf, cap, &len, "A", (icw >> 24) & 0xFF);
-        gen_read_rgb(buf, cap, &len, "B", (icw >> 16) & 0xFF);
-        gen_read_rgb(buf, cap, &len, "C", (icw >> 8) & 0xFF);
-        gen_read_rgb(buf, cap, &len, "D", icw & 0xFF);
-        gen_read_alpha(buf, cap, &len, "aA", (aicw >> 24) & 0xFF);
-        gen_read_alpha(buf, cap, &len, "aB", (aicw >> 16) & 0xFF);
-        gen_read_alpha(buf, cap, &len, "aC", (aicw >> 8) & 0xFF);
-        gen_read_alpha(buf, cap, &len, "aD", aicw & 0xFF);
-        gen_add(buf, cap, &len,
-                "float dab = A.x * B.x + A.y * B.y + A.z * B.z;\n"
-                "float dcd = C.x * D.x + C.y * D.y + C.z * D.z;\n"
-                "vec3 pab = %s;\n"
-                "vec3 pcd = %s;\n"
-                "vec3 sum = %s;\n"
-                "vec3 ab = clamp(vec3(map_out(pab.x, %d), map_out(pab.y, %d), map_out(pab.z, %d)), -1.0, 1.0);\n"
-                "vec3 cd = clamp(vec3(map_out(pcd.x, %d), map_out(pcd.y, %d), map_out(pcd.z, %d)), -1.0, 1.0);\n"
-                "vec3 ms = clamp(vec3(map_out(sum.x, %d), map_out(sum.y, %d), map_out(sum.z, %d)), -1.0, 1.0);\n"
-                "float apab = aA * aB;\n"
-                "float apcd = aC * aD;\n"
-                "float asum = %s;\n"
-                "float aab = clamp(map_out(apab, %d), -1.0, 1.0);\n"
-                "float acd = clamp(map_out(apcd, %d), -1.0, 1.0);\n"
-                "float ams = clamp(map_out(asum, %d), -1.0, 1.0);\n",
-                (fl & 2) ? "vec3(dab)" : "A * B",
-                (fl & 1) ? "vec3(dcd)" : "C * D",
-                (fl & 4) ? "(muxcd != 0.0 ? pcd : pab)" : "(pab + pcd)",
-                (int)(fl & 0x38), (int)(fl & 0x38), (int)(fl & 0x38),
-                (int)(fl & 0x38), (int)(fl & 0x38), (int)(fl & 0x38),
-                (int)(fl & 0x38), (int)(fl & 0x38), (int)(fl & 0x38),
-                (afl & 4) ? "(muxcd != 0.0 ? apcd : apab)" : "(apab + apcd)",
-                (int)(afl & 0x38), (int)(afl & 0x38), (int)(afl & 0x38));
-        if ((ocw >> 4) & 0xF) {
-            gen_add(buf, cap, &len, "R[%u].rgb = ab;\n", (ocw >> 4) & 0xF);
-            if (fl & 0x80)
-                gen_add(buf, cap, &len, "R[%u].a = ab.z;\n", (ocw >> 4) & 0xF);
-        }
-        if (ocw & 0xF) {
-            gen_add(buf, cap, &len, "R[%u].rgb = cd;\n", ocw & 0xF);
-            if (fl & 0x40)
-                gen_add(buf, cap, &len, "R[%u].a = cd.z;\n", ocw & 0xF);
-        }
-        if ((ocw >> 8) & 0xF)
-            gen_add(buf, cap, &len, "R[%u].rgb = ms;\n", (ocw >> 8) & 0xF);
-        if ((aocw >> 4) & 0xF)
-            gen_add(buf, cap, &len, "R[%u].a = aab;\n", (aocw >> 4) & 0xF);
-        if (aocw & 0xF)
-            gen_add(buf, cap, &len, "R[%u].a = acd;\n", aocw & 0xF);
-        if ((aocw >> 8) & 0xF)
-            gen_add(buf, cap, &len, "R[%u].a = ams;\n", (aocw >> 8) & 0xF);
-        gen_add(buf, cap, &len, "R[0] = vec4(0.0);\n}\n");
-    }
-    /* Final combiner. */
-    if (rc->final0 || rc->final1) {
-        uint32_t f0 = rc->final0, f1 = rc->final1, fflags = f1 & 0xFF;
-        gen_add(buf, cap, &len, "R[1] = ");
-        gen_unpack(buf, cap, &len, rc->final_c0);
-        gen_add(buf, cap, &len, ";\nR[2] = ");
-        gen_unpack(buf, cap, &len, rc->final_c1);
-        gen_add(buf, cap, &len, ";\n");
-        gen_add(buf, cap, &len,
-                "{\n"
-                "vec3 sa = %s;\n"
-                "vec3 sb = %s;\n"
-                "R[14].rgb = %s;\n"
-                "}\n"
-                "R[14].a = 0.0;\n",
-                (fflags & 0x40) ? "(1.0 - R[5].rgb)" : "R[5].rgb",
-                (fflags & 0x20) ? "(1.0 - R[12].rgb)" : "R[12].rgb",
-                (fflags & 0x80) ? "clamp(sa + sb, 0.0, 1.0)" : "(sa + sb)");
-        gen_read_rgb(buf, cap, &len, "E", (f1 >> 24) & 0xFF);
-        gen_read_rgb(buf, cap, &len, "F", (f1 >> 16) & 0xFF);
-        gen_add(buf, cap, &len, "R[15].rgb = E * F;\nR[15].a = 0.0;\n");
-        gen_read_rgb(buf, cap, &len, "A", (f0 >> 24) & 0xFF);
-        gen_read_rgb(buf, cap, &len, "B", (f0 >> 16) & 0xFF);
-        gen_read_rgb(buf, cap, &len, "C", (f0 >> 8) & 0xFF);
-        gen_read_rgb(buf, cap, &len, "D", f0 & 0xFF);
-        gen_read_alpha(buf, cap, &len, "oA", (f1 >> 8) & 0xFF);
-        gen_add(buf, cap, &len,
-                "vec4 outc;\n"
-                "outc.rgb = D + C * (1.0 - A) + B * A;\n"
-                "outc.a = oA;\n");
-    } else {
-        gen_add(buf, cap, &len, "vec4 outc = R[12];\n");
-    }
-    gen_add(buf, cap, &len,
-            "outc = clamp(outc, 0.0, 1.0);\n"
-            "if (uAlphaTest != 0 && outc.a < uAlphaRef) discard;\n"
-            "oColor = outc;\n"
-            "}\n");
-    if (gen_fail)
-        return NULL;
-    return buf;
-}
-
-/* Find (compiling if needed) the generated program for this state.
- * Returns the cache entry (prog 0 = failed, caller uses simple). */
-static GenProg *gen_program_for(const Nv2aBatch *b, uint32_t depth_mask)
-{
-    uint64_t h = gen_hash(b->rc, b->clip_plane_mode, depth_mask);
-    GenProg *g = NULL;
-    int i;
-    for (i = 0; i < 16; i++)
-        if (s_gen[i].hash == h && s_gen[i].used) {
-            g = &s_gen[i];
-            break;
-        }
-    if (g) {
-        g->used = ++s_gen_clock;
-        return g;
-    }
-    {
-        const char *src = gen_build_source(b->rc, b->clip_plane_mode, depth_mask);
-        GLuint vs, fs;
-        g = &s_gen[0];
-        for (i = 1; i < 16; i++)
-            if (s_gen[i].used < g->used)
-                g = &s_gen[i];
-        memset(g, 0, sizeof *g);
-        g->hash = h;
-        g->used = ++s_gen_clock;
-        if (!src)
-            return g;   /* prog stays 0: simple fallback */
-        {
-            static const char *gd = (const char *)-1;
-            if (gd == (const char *)-1)
-                gd = getenv("RECOMP_GL_GEN_DUMP");
-            if (gd) {
-                char path[512];
-                FILE *f;
-                snprintf(path, sizeof path, "%s%016llX.glsl", gd,
-                         (unsigned long long)h);
-                f = fopen(path, "wb");
-                if (f) {
-                    fputs(src, f);
-                    fclose(f);
-                }
-            }
-        }
-        vs = compile_shader(GL_VERTEX_SHADER, VS);
-        fs = src ? compile_shader(GL_FRAGMENT_SHADER, src) : 0;
-        if (!vs || !fs) {
-            fprintf(stderr, "  [GL] generated PS compile failed, using simple PS\n");
-            return g;
-        }
-        g->prog = glCreateProgram();
-        glAttachShader(g->prog, vs);
-        glAttachShader(g->prog, fs);
-        glBindAttribLocation(g->prog, 0, "aPos");
-        glBindAttribLocation(g->prog, 1, "aColor");
-        glBindAttribLocation(g->prog, 2, "aUV");
-        glBindAttribLocation(g->prog, 3, "aRhw");
-        glBindAttribLocation(g->prog, 4, "aTc0");
-        glBindAttribLocation(g->prog, 5, "aTc1");
-        glBindAttribLocation(g->prog, 6, "aTc2");
-        glBindAttribLocation(g->prog, 7, "aTc3");
-        glBindAttribLocation(g->prog, 8, "aD1");
-        glBindAttribLocation(g->prog, 9, "aFog");
-        glLinkProgram(g->prog);
-        glDeleteShader(vs);
-        glDeleteShader(fs);
-        {
-            GLint ok = 0;
-            glGetProgramiv(g->prog, GL_LINK_STATUS, &ok);
-            if (!ok) {
-                char log[2048];
-                GLsizei n = 0;
-                glGetProgramInfoLog(g->prog, sizeof log, &n, log);
-                fprintf(stderr, "  [GL] generated PS link failed: %.*s\n",
-                        (int)n, log);
-                glDeleteProgram(g->prog);
-                g->prog = 0;
-                return g;
-            }
-        }
-        g->u_size = glGetUniformLocation(g->prog, "uSize");
-        g->u_z = glGetUniformLocation(g->prog, "uZ");
-        g->u_aa = glGetUniformLocation(g->prog, "uAa");
-        g->u_round = glGetUniformLocation(g->prog, "uRound");
-        g->u_fog_color = glGetUniformLocation(g->prog, "uFogColor");
-        g->u_alpha_test = glGetUniformLocation(g->prog, "uAlphaTest");
-        g->u_alpha_ref = glGetUniformLocation(g->prog, "uAlphaRef");
-        for (i = 0; i < 4; i++) {
-            char name[16];
-            snprintf(name, sizeof name, "uTex%d", i);
-            g->u_tex[i] = glGetUniformLocation(g->prog, name);
-            snprintf(name, sizeof name, "uTexSize%d", i);
-            g->u_tex_size[i] = glGetUniformLocation(g->prog, name);
-        }
-    }
-    return g;
 }
 
 static int init_context(void)
@@ -681,12 +240,6 @@ static int init_context(void)
     glBindAttribLocation(s_prog, 1, "aColor");
     glBindAttribLocation(s_prog, 2, "aUV");
     glBindAttribLocation(s_prog, 3, "aRhw");
-    glBindAttribLocation(s_prog, 4, "aTc0");
-    glBindAttribLocation(s_prog, 5, "aTc1");
-    glBindAttribLocation(s_prog, 6, "aTc2");
-    glBindAttribLocation(s_prog, 7, "aTc3");
-    glBindAttribLocation(s_prog, 8, "aD1");
-    glBindAttribLocation(s_prog, 9, "aFog");
     glLinkProgram(s_prog);
     glDeleteShader(vs);
     glDeleteShader(fs);
@@ -731,24 +284,6 @@ static int init_context(void)
     glEnableVertexAttribArray(3);
     glVertexAttribPointer(3, 1, GL_FLOAT, GL_FALSE, sizeof(Nv2aVertex),
                           (const void *)offsetof(Nv2aVertex, rhw));
-    glEnableVertexAttribArray(4);
-    glVertexAttribPointer(4, 4, GL_FLOAT, GL_FALSE, sizeof(Nv2aVertex),
-                          (const void *)offsetof(Nv2aVertex, tc[0]));
-    glEnableVertexAttribArray(5);
-    glVertexAttribPointer(5, 4, GL_FLOAT, GL_FALSE, sizeof(Nv2aVertex),
-                          (const void *)offsetof(Nv2aVertex, tc[1]));
-    glEnableVertexAttribArray(6);
-    glVertexAttribPointer(6, 4, GL_FLOAT, GL_FALSE, sizeof(Nv2aVertex),
-                          (const void *)offsetof(Nv2aVertex, tc[2]));
-    glEnableVertexAttribArray(7);
-    glVertexAttribPointer(7, 4, GL_FLOAT, GL_FALSE, sizeof(Nv2aVertex),
-                          (const void *)offsetof(Nv2aVertex, tc[3]));
-    glEnableVertexAttribArray(8);
-    glVertexAttribPointer(8, 4, GL_UNSIGNED_BYTE, GL_TRUE, sizeof(Nv2aVertex),
-                          (const void *)offsetof(Nv2aVertex, d1));
-    glEnableVertexAttribArray(9);
-    glVertexAttribPointer(9, 1, GL_FLOAT, GL_FALSE, sizeof(Nv2aVertex),
-                          (const void *)offsetof(Nv2aVertex, fog));
     glBindVertexArray(0);
 
     glDisable(GL_SCISSOR_TEST);
@@ -757,16 +292,6 @@ static int init_context(void)
     fprintf(stderr, "  [GL] %s on %s\n",
             (const char *)glGetString(GL_VERSION),
             (const char *)glGetString(GL_RENDERER));
-    {
-        uint8_t white[4] = {255, 255, 255, 255};
-        glGenTextures(1, &s_white_tex);
-        glBindTexture(GL_TEXTURE_2D, s_white_tex);
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_RGBA,
-                     GL_UNSIGNED_BYTE, white);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-        glBindTexture(GL_TEXTURE_2D, 0);
-    }
     s_ready = 1;
     return 1;
 }
@@ -798,36 +323,18 @@ static int ensure_fbo(uint32_t va, uint32_t w, uint32_t h)
     for (i = 0; i < s_surf_count; i++)
         if (s_surfs[i].va == va && s_surfs[i].gw == w && s_surfs[i].gh == h) { sf = &s_surfs[i]; break; }
     if (sf && sf->fbo) {
-        /* Cross-size switch at the same VA: if the sibling size was
-         * rendered more recently, its pixels are the current memory
-         * contents -- copy them over (see creation blit below). */
-        GlSurf *old = NULL;
-        for (i = 0; i < s_surf_count; i++) {
-            if (s_surfs[i].va == va && &s_surfs[i] != sf && s_surfs[i].fbo
-                && (!old || s_surfs[i].used > old->used))
-                old = &s_surfs[i];
-        }
-        if (old && old->used > sf->used) {
-            GLsizei bw = (GLsizei)(old->w < sf->w ? old->w : sf->w);
-            GLsizei bh = (GLsizei)(old->h < sf->h ? old->h : sf->h);
-            glBindFramebuffer(GL_READ_FRAMEBUFFER, old->fbo);
-            glBindFramebuffer(GL_DRAW_FRAMEBUFFER, sf->fbo);
-            glBlitFramebuffer(0, 0, bw, bh, 0, 0, bw, bh,
-                              GL_COLOR_BUFFER_BIT, GL_NEAREST);
-            glBindFramebuffer(GL_FRAMEBUFFER, sf->fbo);
-        }
-        sf->used = sf->touched = ++s_surf_clock;
+        sf->used = ++s_surf_clock;
         s_fbo = sf->fbo; s_fbo_tex = sf->tex; s_fbo_depth = sf->depth;
         s_fbo_w = sf->w; s_fbo_h = sf->h; s_cur_surf_va = va; s_cur_surf = sf;
         return 1;
     }
     if (!sf) {
-        if (s_surf_count < GL_SURF_MAX) {
+        if (s_surf_count < 8) {
             sf = &s_surfs[s_surf_count++];
         } else {
             sf = &s_surfs[0];
-            for (i = 1; i < GL_SURF_MAX; i++)
-                if (s_surfs[i].touched < sf->touched) sf = &s_surfs[i];
+            for (i = 1; i < 8; i++)
+                if (s_surfs[i].used < sf->used) sf = &s_surfs[i];
         }
         memset(sf, 0, sizeof *sf);
         sf->va = va;
@@ -845,7 +352,7 @@ static int ensure_fbo(uint32_t va, uint32_t w, uint32_t h)
         sf->gw = w; sf->gh = h; sf->w = fw; sf->h = fh;
         w = fw; h = fh;
     }
-    sf->used = sf->touched = ++s_surf_clock;
+    sf->used = ++s_surf_clock;
     glGenTextures(1, &sf->tex);
     glBindTexture(GL_TEXTURE_2D, sf->tex);
     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, (GLsizei)w, (GLsizei)h, 0,
@@ -867,31 +374,6 @@ static int ensure_fbo(uint32_t va, uint32_t w, uint32_t h)
         s_failed = 1;
         return 0;
     }
-    {
-        /* Same VA at another clip size is the SAME guest memory on
-         * hardware (the clip rect changes between passes; the pixels
-         * do not move). Our per-size FBOs would lose whatever the
-         * other size drew -- Hit & Run's front end renders its scene
-         * pass at 1278x479 and the panel pass at 1280x480 on one VA,
-         * so the panel's fresh FBO showed an empty middle where the
-         * first pass's content belonged. Seed the new FBO with the
-         * most recent same-VA contents (top-left aligned). */
-        GlSurf *old = NULL;
-        for (i = 0; i < s_surf_count; i++) {
-            if (s_surfs[i].va == va && &s_surfs[i] != sf && s_surfs[i].fbo
-                && (!old || s_surfs[i].used > old->used))
-                old = &s_surfs[i];
-        }
-        if (old) {
-            GLsizei bw = (GLsizei)(old->w < sf->w ? old->w : sf->w);
-            GLsizei bh = (GLsizei)(old->h < sf->h ? old->h : sf->h);
-            glBindFramebuffer(GL_READ_FRAMEBUFFER, old->fbo);
-            glBindFramebuffer(GL_DRAW_FRAMEBUFFER, sf->fbo);
-            glBlitFramebuffer(0, 0, bw, bh, 0, 0, bw, bh,
-                              GL_COLOR_BUFFER_BIT, GL_NEAREST);
-            glBindFramebuffer(GL_FRAMEBUFFER, sf->fbo);
-        }
-    }
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
     s_fbo = sf->fbo; s_fbo_tex = sf->tex; s_fbo_depth = sf->depth;
     s_fbo_w = w; s_fbo_h = h; s_cur_surf_va = va; s_cur_surf = sf;
@@ -905,10 +387,8 @@ static GlSurf *surf_find(uint32_t va, uint32_t w, uint32_t h)
     int i;
     for (i = 0; i < s_surf_count; i++)
         if (s_surfs[i].va == va && s_surfs[i].gw == w && s_surfs[i].gh == h
-            && s_surfs[i].tex) {
-            s_surfs[i].touched = ++s_surf_clock;   /* eviction clock only */
+            && s_surfs[i].tex)
             return &s_surfs[i];
-        }
     return NULL;
 }
 
@@ -1489,12 +969,12 @@ static void gl_draw(const Nv2aSurface *s, const Nv2aBatch *b)
             if (b->vertices[i].rhw > hi_rhw) hi_rhw = b->vertices[i].rhw;
         }
         fprintf(stderr, "[GLTRACE] flip=%u #%u n=%u xy=(%.0f,%.0f)-(%.0f,%.0f)"
-                " z=(%g,%g) rhw=(%g,%g) surf=%08X %ux%u"
+                " z=(%g,%g) rhw=(%g,%g) surf=%ux%u"
                 " tex=%s %08X %ux%u fmt=%02X filt=%08X uv0=%.1f,%.1f blend=%u %X/%X"
                 " atest=%u/%u ztest=%u zfunc=%X zwrite=%u cull=%u/%X/%X sten=%u/%X/%u/%X"
                 " mask=%08X zp=%u count=%u\n",
                 s_flip_no, s_trace_draws, b->count, lo_x, lo_y, hi_x, hi_y,
-                lo_z, hi_z, lo_rhw, hi_rhw, s->color_va, s->width, s->height,
+                lo_z, hi_z, lo_rhw, hi_rhw, s->width, s->height,
                 b->texture ? "on" : "off",
                 b->texture ? b->texture->offset : 0,
                 b->texture ? b->texture->width : 0,
@@ -1533,60 +1013,16 @@ static void gl_draw(const Nv2aSurface *s, const Nv2aBatch *b)
         zoff = s_depth_min;
     }
 
-    /* Program selection: generated combiner PS when the title has
-     * programmed combiners (Xemu model), else the simple PS. */
-    GenProg *draw_gp = NULL;
+    glUseProgram(s_prog);
+    glUniform2f(s_u_size, (float)s->width, (float)s->height);
+    glUniform2f(s_u_z, zscale, zoff);
     {
-        GenProg *gp = NULL;
-        GLint L_size, L_z, L_aa, L_round, L_atest, L_aref;
-        int sti;
-        uint32_t depth_mask = 0;
-        for (sti = 0; sti < 4; sti++)
-            if (b->stages[sti] && gen_is_depth_fmt(b->stages[sti]->color))
-                depth_mask |= 1u << sti;
-        if (b->use_combiner && b->rc && !getenv("RECOMP_GL_SIMPLE_PS"))
-            gp = gen_program_for(b, depth_mask);
-        if (gp && !gp->prog)
-            gp = NULL;              /* compile failed: simple fallback */
-        draw_gp = gp;
-        L_size = gp ? gp->u_size : s_u_size;
-        L_z = gp ? gp->u_z : s_u_z;
-        L_aa = gp ? gp->u_aa : s_u_aa;
-        L_round = gp ? gp->u_round : s_u_round;
-        L_atest = gp ? gp->u_alpha_test : s_u_alpha_test;
-        L_aref = gp ? gp->u_alpha_ref : s_u_alpha_ref;
-        glUseProgram(gp ? gp->prog : s_prog);
-        glUniform2f(L_size, (float)s->width, (float)s->height);
-        glUniform2f(L_z, zscale, zoff);
-        {
-            static int no_round = -1;
-            if (no_round < 0)
-                no_round = getenv("RECOMP_GL_NO_ROUND") ? 1 : 0;
-            glUniform2f(L_aa, (float)(s->aa_sx ? s->aa_sx : 1),
-                        (float)(s->aa_sy ? s->aa_sy : 1));
-            glUniform1f(L_round, no_round ? 0.0f : 1.0f);
-        }
-        /* Alpha test (in-shader). Done here because the location set
-         * depends on the active program. */
-        glUniform1i(L_atest,
-                    (r->alpha_test_enable && !getenv("RECOMP_GL_NO_ATEST")) ? 1 : 0);
-        glUniform1f(L_aref, (float)(r->alpha_ref & 0xFF) / 255.0f);
-        (void)depth_mask;
-        /* Stash for the texture-stage block below via file-scope-free
-         * trick: recompute there from b (gp lookup is a hash hit). */
-        if (gp) {
-            int gst;
-            for (gst = 0; gst < 4; gst++) {
-                GLuint id = b->stages[gst] ? texture_for(b->stages[gst]) : 0;
-                glActiveTexture(GL_TEXTURE0 + gst);
-                glBindTexture(GL_TEXTURE_2D, id ? id : s_white_tex);
-                glUniform1i(gp->u_tex[gst], gst);
-                glUniform2f(gp->u_tex_size[gst],
-                            b->stages[gst] ? (float)b->stages[gst]->width : 1.0f,
-                            b->stages[gst] ? (float)b->stages[gst]->height : 1.0f);
-            }
-            glUniform3f(gp->u_fog_color, r->fog_r, r->fog_g, r->fog_b);
-        }
+        static int no_round = -1;
+        if (no_round < 0)
+            no_round = getenv("RECOMP_GL_NO_ROUND") ? 1 : 0;
+        glUniform2f(s_u_aa, (float)(s->aa_sx ? s->aa_sx : 1),
+                    (float)(s->aa_sy ? s->aa_sy : 1));
+        glUniform1f(s_u_round, no_round ? 0.0f : 1.0f);
     }
     {
         /* RECOMP_GL_NO_<BLEND|DEPTH|STENCIL|ATEST|TEX>, RECOMP_GL_FORCE_WHITE:
@@ -1599,14 +1035,12 @@ static void gl_draw(const Nv2aSurface *s, const Nv2aBatch *b)
             no_stencil = getenv("RECOMP_GL_NO_STENCIL") != NULL;
             no_atest   = getenv("RECOMP_GL_NO_ATEST") != NULL;
             no_tex     = getenv("RECOMP_GL_NO_TEX") != NULL;
-            if (!draw_gp) {
             glUniform1f(s_u_force_white,
                         getenv("RECOMP_GL_FORCE_WHITE") ? 1.0f : 0.0f);
             glUniform1f(s_u_force_uv,
                         getenv("RECOMP_GL_FORCE_UV") ? 1.0f : 0.0f);
             glUniform1f(s_u_affine_uv,
                         getenv("RECOMP_GL_AFFINE_UV") ? 1.0f : 0.0f);
-            }
         }
         (void)no_blend; (void)no_depth; (void)no_stencil; (void)no_atest; (void)no_tex;
     }
@@ -1627,13 +1061,10 @@ static void gl_draw(const Nv2aSurface *s, const Nv2aBatch *b)
         glDisable(GL_BLEND);
     }
 
-    /* Alpha test, moved into the fragment shader: core profile has none.
-     * (Generated program: already set on its own locations above.) */
-    if (!draw_gp) {
-        glUniform1i(s_u_alpha_test,
-                    (r->alpha_test_enable && !getenv("RECOMP_GL_NO_ATEST")) ? 1 : 0);
-        glUniform1f(s_u_alpha_ref, (float)(r->alpha_ref & 0xFF) / 255.0f);
-    }
+    /* Alpha test, moved into the fragment shader: core profile has none. */
+    glUniform1i(s_u_alpha_test,
+                (r->alpha_test_enable && !getenv("RECOMP_GL_NO_ATEST")) ? 1 : 0);
+    glUniform1f(s_u_alpha_ref, (float)(r->alpha_ref & 0xFF) / 255.0f);
 
     /* Depth. */
     if (r->depth_test_enable && !getenv("RECOMP_GL_NO_DEPTH")) {
@@ -1687,8 +1118,7 @@ static void gl_draw(const Nv2aSurface *s, const Nv2aBatch *b)
         glDisable(GL_CULL_FACE);
     }
 
-    /* Texture stage 0 (simple program only; generated binds above). */
-    if (!draw_gp) {
+    /* Texture stage 0. */
     if (b->texture && !getenv("RECOMP_GL_NO_TEX")) {
         GLuint id = texture_for(b->texture);
         {
@@ -1726,7 +1156,6 @@ static void gl_draw(const Nv2aSurface *s, const Nv2aBatch *b)
         }
     } else {
         glUniform1i(s_u_use_tex, 0);
-    }
     }
 
     glBindVertexArray(s_vao);
