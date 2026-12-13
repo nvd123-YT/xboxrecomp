@@ -519,12 +519,20 @@ static void apply_tex_params(const Nv2aTexture *t, int surface)
     }
     {
         static float max_aniso = -1.0f;
+        static float force_aniso = -1.0f;
         float want = t->aniso ? (float)t->aniso : 1.0f;
         if (max_aniso < 0) {
             glGetFloatv(GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT, &max_aniso);
             if (max_aniso < 1.0f)
                 max_aniso = 1.0f;
+            fprintf(stderr, "  [GL] max anisotropy %g\n", (double)max_aniso);
         }
+        if (force_aniso < 0) {
+            const char *e = getenv("RECOMP_GL_ANISO");
+            force_aniso = e ? (float)atof(e) : 0.0f;
+        }
+        if (force_aniso > 0.0f)
+            want = force_aniso;
         if (want > max_aniso)
             want = max_aniso;
         glTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_MAX_ANISOTROPY_EXT, want);
@@ -970,7 +978,7 @@ static void gl_draw(const Nv2aSurface *s, const Nv2aBatch *b)
         }
         fprintf(stderr, "[GLTRACE] flip=%u #%u n=%u xy=(%.0f,%.0f)-(%.0f,%.0f)"
                 " z=(%g,%g) rhw=(%g,%g) surf=%ux%u"
-                " tex=%s %08X %ux%u fmt=%02X filt=%08X uv0=%.1f,%.1f blend=%u %X/%X"
+                " tex=%s %08X %ux%u fmt=%02X filt=%08X aniso=%u lod=%u/%u uv0=%.1f,%.1f blend=%u %X/%X"
                 " atest=%u/%u ztest=%u zfunc=%X zwrite=%u cull=%u/%X/%X sten=%u/%X/%u/%X"
                 " mask=%08X zp=%u count=%u\n",
                 s_flip_no, s_trace_draws, b->count, lo_x, lo_y, hi_x, hi_y,
@@ -981,6 +989,9 @@ static void gl_draw(const Nv2aSurface *s, const Nv2aBatch *b)
                 b->texture ? b->texture->height : 0,
                 b->texture ? b->texture->color : 0,
                 b->texture ? b->texture->filter : 0,
+                b->texture ? b->texture->aniso : 0,
+                b->texture ? b->texture->min_lod : 0,
+                b->texture ? b->texture->max_lod : 0,
                 b->texture ? b->vertices[0].u : 0.0f,
                 b->texture ? b->vertices[0].v : 0.0f,
                 r->blend_enable, r->blend_src, r->blend_dst,
