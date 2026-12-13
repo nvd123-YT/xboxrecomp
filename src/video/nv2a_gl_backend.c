@@ -1381,7 +1381,10 @@ static void gl_draw(const Nv2aSurface *s, const Nv2aBatch *b)
             mp2 = getenv("RECOMP_GL_MID_PANEL");
         if (b->texture && b->texture->offset == 0x8118A000)
             panel_flip = s_flip_no;
-        if (b->texture && b->texture->offset == 0x80B37000) {
+        if (b->texture && b->texture->offset == 0x80B37000
+            && b->count && b->vertices[0].y > 40.0f && b->vertices[0].y < 120.0f) {
+            /* RESUME/NEW GAME title band only (the same atlas draws
+             * the title-screen logo lower down). */
             title_flip = s_flip_no;
             s_seen_resume_title = 1;
         }
@@ -1393,9 +1396,40 @@ static void gl_draw(const Nv2aSurface *s, const Nv2aBatch *b)
                           "/tmp/hr-investigate/pre_additive.bmp");
         }
         {
+            /* One-shot dump just AFTER the center panel tile
+             * (811BB000) draws: isolates whether that tile (or the
+             * tiles before it) paints the interior cyan. */
+            static uint32_t prev_off;
+            static int adone;
+            if (mp2 && !adone && prev_off == 0x811BB000u && s->width == 1280
+                && s_flip_no > 4000) {
+                adone = 1;
+                dump_fbo_file(s_fbo, s_fbo_w, s_fbo_h,
+                              "/tmp/hr-investigate/after_center_tile.bmp");
+            }
+            prev_off = b->texture ? b->texture->offset : 0;
+        }
+        {
             /* Also dump once just before the first panel-tile draw of
-             * a flip (post-blit, pre-tiles state). */
+             * a flip (post-blit, pre-tiles state), plus one-shot dumps
+             * before the title-texture and fullscreen-icon draws to
+             * bracket the painters between blit and flip end. */
             static int tdone;
+            static struct { uint32_t off; const char *path; int done; } trigs[4] = {
+                { 0x8118A000u, "/tmp/hr-investigate/at_tiles.bmp", 0 },
+                { 0x80B37000u, "/tmp/hr-investigate/at_title.bmp", 0 },
+                { 0x81149000u, "/tmp/hr-investigate/at_icon.bmp", 0 },
+                { 0x804C8000u, "/tmp/hr-investigate/at_additive.bmp", 0 },
+            };
+            int ti;
+            if (mp2 && b->texture && s_flip_no > 4000 && s->width == 1280) {
+                for (ti = 0; ti < 4; ti++) {
+                    if (!trigs[ti].done && b->texture->offset == trigs[ti].off) {
+                        trigs[ti].done = 1;
+                        dump_fbo_file(s_fbo, s_fbo_w, s_fbo_h, trigs[ti].path);
+                    }
+                }
+            }
             if (mp2 && !tdone && b->texture
                 && b->texture->offset == 0x8118A000 && s_flip_no > 4000
                 && s->width == 1280) {
