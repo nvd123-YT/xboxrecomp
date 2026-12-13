@@ -91,7 +91,8 @@ static GLuint s_copy_fbo, s_copy_tex;
 static uint32_t s_copy_w, s_copy_h;
 
 static GLint s_u_size, s_u_z, s_u_tex, s_u_tex_size, s_u_use_tex,
-             s_u_alpha_test, s_u_alpha_ref, s_u_force_white, s_u_force_uv, s_u_affine_uv;
+             s_u_alpha_test, s_u_alpha_ref, s_u_force_white, s_u_force_uv, s_u_affine_uv,
+             s_u_aa, s_u_round;
 
 static uint8_t *s_readback;
 static size_t   s_readback_cap;
@@ -123,13 +124,20 @@ static const char *VS =
 "in float aRhw;\n"
 "uniform vec2 uSize;\n"
 "uniform vec2 uZ;\n"          /* scale, offset: d = aPos.z * scale + offset */
+"uniform vec2 uAa;\n"         /* surface AA factor (logical -> real pixels) */
+"uniform float uRound;\n"     /* 1: snap like Xemu roundScreenCoords */
 "out vec4 vColor;\n"
 "out vec2 vUV;\n"
 "out vec2 vUVw;\n"
 "out float vRhw;\n"
 "void main() {\n"
-"    vec2 ndc = vec2(aPos.x / uSize.x * 2.0 - 1.0,\n"
-"                    1.0 - aPos.y / uSize.y * 2.0);\n"
+"    vec2 sp = aPos.xy;\n"
+"    if (uRound != 0.0) {\n"
+"        vec2 lp = sp / uAa;\n"
+"        sp = trunc(lp * 16.0) / 16.0 * uAa;\n"
+"    }\n"
+"    vec2 ndc = vec2(sp.x / uSize.x * 2.0 - 1.0,\n"
+"                    1.0 - sp.y / uSize.y * 2.0);\n"
 "    float d = clamp(aPos.z * uZ.x + uZ.y, 0.0, 1.0);\n"
 "    gl_Position = vec4(ndc, d * 2.0 - 1.0, 1.0);\n"
 "    vColor = aColor.bgra;\n"   /* 0xAARRGGBB in memory is B,G,R,A bytes */
@@ -249,6 +257,8 @@ static int init_context(void)
     }
     s_u_size       = glGetUniformLocation(s_prog, "uSize");
     s_u_z          = glGetUniformLocation(s_prog, "uZ");
+    s_u_aa         = glGetUniformLocation(s_prog, "uAa");
+    s_u_round      = glGetUniformLocation(s_prog, "uRound");
     s_u_tex        = glGetUniformLocation(s_prog, "uTex");
     s_u_tex_size   = glGetUniformLocation(s_prog, "uTexSize");
     s_u_use_tex    = glGetUniformLocation(s_prog, "uUseTex");
@@ -962,7 +972,7 @@ static void gl_draw(const Nv2aSurface *s, const Nv2aBatch *b)
                 " z=(%g,%g) rhw=(%g,%g) surf=%ux%u"
                 " tex=%s %08X %ux%u fmt=%02X filt=%08X uv0=%.1f,%.1f blend=%u %X/%X"
                 " atest=%u/%u ztest=%u zfunc=%X zwrite=%u cull=%u/%X/%X sten=%u/%X/%u/%X"
-                " mask=%08X count=%u\n",
+                " mask=%08X zp=%u count=%u\n",
                 s_flip_no, s_trace_draws, b->count, lo_x, lo_y, hi_x, hi_y,
                 lo_z, hi_z, lo_rhw, hi_rhw, s->width, s->height,
                 b->texture ? "on" : "off",
@@ -978,7 +988,7 @@ static void gl_draw(const Nv2aSurface *s, const Nv2aBatch *b)
                 r->depth_test_enable, r->depth_func, r->depth_write,
                 r->cull_enable, r->cull_face, r->front_face,
                 r->stencil_enable, r->stencil_func, r->stencil_ref, r->stencil_func_mask,
-                r->color_mask, b->count);
+                r->color_mask, r->z_perspective, b->count);
         s_trace_draws++;
     }
     }
@@ -1006,6 +1016,14 @@ static void gl_draw(const Nv2aSurface *s, const Nv2aBatch *b)
     glUseProgram(s_prog);
     glUniform2f(s_u_size, (float)s->width, (float)s->height);
     glUniform2f(s_u_z, zscale, zoff);
+    {
+        static int no_round = -1;
+        if (no_round < 0)
+            no_round = getenv("RECOMP_GL_NO_ROUND") ? 1 : 0;
+        glUniform2f(s_u_aa, (float)(s->aa_sx ? s->aa_sx : 1),
+                    (float)(s->aa_sy ? s->aa_sy : 1));
+        glUniform1f(s_u_round, no_round ? 0.0f : 1.0f);
+    }
     {
         /* RECOMP_GL_NO_<BLEND|DEPTH|STENCIL|ATEST|TEX>, RECOMP_GL_FORCE_WHITE:
          * bisect a black frame between GL state, sampling and the diffuse
@@ -1056,6 +1074,7 @@ static void gl_draw(const Nv2aSurface *s, const Nv2aBatch *b)
         glDisable(GL_DEPTH_TEST);
     }
     glDepthMask(r->depth_write ? GL_TRUE : GL_FALSE);
+    glEnable(GL_DEPTH_CLAMP);   /* Xemu draw.c: always on */
     /* Polygon offset (decals, road markings, blob shadows): without
      * it coplanar geometry z-fights and the ground appears to tear
      * and glitch whenever the camera moves. */

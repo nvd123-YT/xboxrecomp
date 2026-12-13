@@ -825,6 +825,7 @@ static void current_render_state(Nv2aRenderState *r)
     r->poly_offset_enable = s_reg[0x0338 / 4] & 1;
     r->poly_offset_factor = reg_f(0x0384);
     r->poly_offset_units  = reg_f(0x0388);
+    r->z_perspective = (s_reg[0x0290 / 4] >> 16) & 1;   /* SET_CONTROL0 (NV097 0x290) */
     r->depth_test_enable = s_gpu.depth_test;
     r->depth_func        = s_gpu.depth_func;
     r->depth_write       = s_gpu.depth_mask;
@@ -2421,6 +2422,28 @@ static void backend_flush(int textured)
         tex.max_lod = s_gpu.texs[0].max_lod;
         tex.border = s_gpu.texs[0].border;
         batch.texture = &tex;
+        {
+            /* Bordered and cube stage-0 textures: the back end gets
+             * neither flag (Xemu handles both; we decode as a plain
+             * 2D texture). Log bounded so a title using them says so. */
+            static unsigned feat_logs;
+            uint32_t stage_mode = (s_gpu.rc.stage_program >> 0) & 0x1F;
+            int depth_tex = s_gpu.texs[0].color == 0x2A || s_gpu.texs[0].color == 0x2E
+                         || s_gpu.texs[0].color == 0x2C || s_gpu.texs[0].color == 0x30;
+            if (feat_logs < 20 && (s_gpu.texs[0].border_color || s_gpu.texs[0].cube
+                    || stage_mode == 1 || stage_mode == 2 || stage_mode == 3
+                    || depth_tex)) {
+                feat_logs++;
+                fprintf(stderr, "  [TEXFEAT] %s mode=%u tex %08X %ux%u fmt %02X\n",
+                        s_gpu.texs[0].cube ? "cube"
+                        : stage_mode == 3 ? "cubemap-mode"
+                        : depth_tex ? "depth-tex"
+                        : (stage_mode == 1 || stage_mode == 2) ? "projective"
+                        : "bordered",
+                        stage_mode,
+                        tex.offset, tex.width, tex.height, tex.color);
+            }
+        }
     }
     s_backend->draw(&surf, &batch);
     s_gpu.tris_drawn += s_bcount / 3;
@@ -4518,6 +4541,17 @@ static void tex_stage_method(uint32_t method, uint32_t param)
     tex_update_valid(t);
     if (stage == 0)
         record_tex_reg(method, param);
+    else if (t->valid) {
+        /* The GL back end samples stage 0 only (Nv2aBatch). Log stage
+         * 1-3 binds (bounded) so a title leaning on multi-texture
+         * stages says so in the log instead of silently flattening. */
+        static unsigned stage_logs;
+        if (stage_logs < 20 && reg == NV097_SET_TEXTURE_OFFSET) {
+            stage_logs++;
+            fprintf(stderr, "  [STAGE] stage %u bound tex %08X %ux%u fmt %02X\n",
+                    stage, t->offset, t->width, t->height, t->color);
+        }
+    }
 }
 
 /* The flip hold (nv2a_flip_hold.h). The executor arms it at FLIP_STALL; the

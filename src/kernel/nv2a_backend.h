@@ -75,6 +75,8 @@ typedef struct {
     uint32_t depth_test_enable, depth_func, depth_write;
     uint32_t poly_offset_enable;                     /* SET_POLY_OFFSET_FILL_ENABLE */
     float    poly_offset_factor, poly_offset_units;  /* SCALE_FACTOR / BIAS (depth units) */
+    uint32_t z_perspective;                          /* SET_CONTROL0 Z_PERSPECTIVE_ENABLE:
+                                                        depth interpolates as w, not z/w */
     uint32_t color_mask;
     uint32_t cull_enable, cull_face, front_face;
     uint32_t zeta_va;                                    /* 0: no depth surface */

@@ -1878,6 +1878,9 @@ NTSTATUS __stdcall xbox_NtQueryDirectoryFile(
         } else {
             strcpy(ctx->pattern, "*");
         }
+        if (getenv("RECOMP_DIRQ_LOG"))
+            fprintf(stderr, "  [DIRQ] scan %s pattern %s\n",
+                    dpath ? dpath : "(null)", ctx->pattern);
     }
 
     /* Advance to the next entry matching the search pattern. */
@@ -1899,6 +1902,8 @@ NTSTATUS __stdcall xbox_NtQueryDirectoryFile(
         if (fnmatch(ctx->pattern, de->d_name, FNM_CASEFOLD) == 0)
             break;
     }
+    if (getenv("RECOMP_DIRQ_LOG"))
+        fprintf(stderr, "  [DIRQ]   -> %s\n", de->d_name);
 
     char full[MAX_PATH];
     snprintf(full, sizeof(full), "%s/%s", dpath ? dpath : ".", de->d_name);
