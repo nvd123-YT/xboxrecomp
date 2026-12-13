@@ -113,10 +113,13 @@ static const char *VS =
 "in vec3 aPos;\n"
 "in vec4 aColor;\n"
 "in vec2 aUV;\n"
+"in float aRhw;\n"
 "uniform vec2 uSize;\n"
 "uniform vec2 uZ;\n"          /* scale, offset: d = aPos.z * scale + offset */
 "out vec4 vColor;\n"
 "out vec2 vUV;\n"
+"out vec2 vUVw;\n"
+"out float vRhw;\n"
 "void main() {\n"
 "    vec2 ndc = vec2(aPos.x / uSize.x * 2.0 - 1.0,\n"
 "                    1.0 - aPos.y / uSize.y * 2.0);\n"
@@ -124,12 +127,16 @@ static const char *VS =
 "    gl_Position = vec4(ndc, d * 2.0 - 1.0, 1.0);\n"
 "    vColor = aColor.bgra;\n"   /* 0xAARRGGBB in memory is B,G,R,A bytes */
 "    vUV = aUV;\n"
+"    vUVw = aUV * aRhw;\n"
+"    vRhw = aRhw;\n"
 "}\n";
 
 static const char *FS =
 "#version 150 core\n"
 "in vec4 vColor;\n"
 "in vec2 vUV;\n"
+"in vec2 vUVw;\n"
+"in float vRhw;\n"
 "uniform sampler2D uTex;\n"
 "uniform vec2 uTexSize;\n"
 "uniform int uUseTex;\n"
@@ -141,7 +148,7 @@ static const char *FS =
 "void main() {\n"
 "    vec4 t = vec4(1.0);\n"
 "    if (uUseTex != 0)\n"
-"        t = texture(uTex, uForceUV != 0.0 ? vec2(0.5) : vUV / uTexSize);\n"
+"        t = texture(uTex, uForceUV != 0.0 ? vec2(0.5) : (vRhw != 0.0 ? (vUVw / vRhw) : vUV) / uTexSize);\n"
 "    vec4 c = vColor * t;\n"
     "    if (uForceWhite != 0.0) c = t;\n"
 "    if (uAlphaTest != 0 && c.a < uAlphaRef)\n"
@@ -216,6 +223,7 @@ static int init_context(void)
     glBindAttribLocation(s_prog, 0, "aPos");
     glBindAttribLocation(s_prog, 1, "aColor");
     glBindAttribLocation(s_prog, 2, "aUV");
+    glBindAttribLocation(s_prog, 3, "aRhw");
     glLinkProgram(s_prog);
     glDeleteShader(vs);
     glDeleteShader(fs);
@@ -254,6 +262,9 @@ static int init_context(void)
     glEnableVertexAttribArray(2);
     glVertexAttribPointer(2, 2, GL_FLOAT, GL_FALSE, sizeof(Nv2aVertex),
                           (const void *)offsetof(Nv2aVertex, u));
+    glEnableVertexAttribArray(3);
+    glVertexAttribPointer(3, 1, GL_FLOAT, GL_FALSE, sizeof(Nv2aVertex),
+                          (const void *)offsetof(Nv2aVertex, rhw));
     glBindVertexArray(0);
 
     glDisable(GL_SCISSOR_TEST);
