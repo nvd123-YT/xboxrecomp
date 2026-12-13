@@ -52,6 +52,10 @@ typedef struct {
      * a linear texture) and the raw SET_TEXTURE_FILTER word (MIN in bits
      * 16-23). A back end that ignores them samples level 0. */
     uint32_t levels, filter;
+    /* SET_TEXTURE_CONTROL0: requested max anisotropy (1<<field, as Xemu
+     * derives it) and the LOD clamps (level numbers). `border` is the
+     * SET_TEXTURE_BORDER_COLOR word (AARRGGBB). */
+    uint32_t aniso, min_lod, max_lod, border;
 } Nv2aTexture;
 
 typedef struct {

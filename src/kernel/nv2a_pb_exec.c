@@ -270,6 +270,7 @@ typedef struct {
     uint32_t palette;                   /* guest address of the CLUT, P8 */
     uint32_t levels;                    /* mip levels, from FORMAT       */
     uint32_t filter;                    /* SET_TEXTURE_FILTER            */
+    uint32_t aniso, min_lod, max_lod;   /* SET_TEXTURE_CONTROL0 fields   */
     uint32_t border;                    /* SET_TEXTURE_BORDER_COLOR      */
     int      border_color;              /* FORMAT: BORDER reads `border` */
     int      cube;                      /* FORMAT: six faces, not one    */
@@ -2415,6 +2416,10 @@ static void backend_flush(int textured)
         tex.palette = s_gpu.texs[0].palette;
         tex.levels = s_gpu.texs[0].pitch ? 1 : s_gpu.texs[0].levels;
         tex.filter = s_gpu.texs[0].filter;
+        tex.aniso = s_gpu.texs[0].aniso;
+        tex.min_lod = s_gpu.texs[0].min_lod;
+        tex.max_lod = s_gpu.texs[0].max_lod;
+        tex.border = s_gpu.texs[0].border;
         batch.texture = &tex;
     }
     s_backend->draw(&surf, &batch);
@@ -4488,6 +4493,14 @@ static void tex_stage_method(uint32_t method, uint32_t param)
         break;
     case NV097_SET_TEXTURE_CONTROL1:
         t->pitch = param >> 16;          /* linear formats only */
+        break;
+    case 0x1B0C:                        /* SET_TEXTURE_CONTROL0 */
+        /* Field layout as Xemu (nv2a_regs.h TEXCTL0_0): MAX_ANISOTROPY
+         * bits 4-5 (anisotropy = 1<<field), MAX_LOD_CLAMP bits 6-15,
+         * MIN_LOD_CLAMP bits 18-27. */
+        t->aniso   = 1u << ((param >> 4) & 0x3);
+        t->max_lod = (param >> 6) & 0x3FF;
+        t->min_lod = (param >> 18) & 0x3FF;
         break;
     case NV097_SET_TEXTURE_IMAGE_RECT:
         t->width  = param >> 16;

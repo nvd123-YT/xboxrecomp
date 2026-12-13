@@ -428,6 +428,114 @@ static void gl_invalidate_run(void)
     s_texture_count = 0;
 }
 
+/* Texture parameters the way Xemu applies them on every bind
+ * (hw/xbox/nv2a/pgraph/gl/texture.c apply_texture_parameters and
+ * gl/constants.h): SET_TEXTURE_FILTER carries small field indices,
+ * not GL enums -- MIN bits 16-21, MAG bits 24-27, LOD_BIAS bits
+ * 0-12 (signed, /256). An earlier version here compared the
+ * extracted byte against GL enum values (0x2700..), which can never
+ * match an 8-bit field, so no texture ever received mipmaps or
+ * linear filtering: everything sampled NEAREST level 0 and
+ * minified textures crawled/shimmered as the camera moved.
+ * RECOMP_GL_NO_MIPMAP=1 strips mipmapped min filters (A/B test). */
+static GLint gl_min_filter(uint32_t filter, int strip_mips)
+{
+    static int no_mip = -1;
+    if (no_mip < 0)
+        no_mip = getenv("RECOMP_GL_NO_MIPMAP") ? 1 : 0;
+    if (no_mip)
+        strip_mips = 1;
+    switch ((filter >> 16) & 0x3F) {
+    case 1:  return GL_NEAREST;                        /* BOX_LOD0 */
+    case 2:  return GL_LINEAR;                         /* TENT_LOD0 */
+    case 3:  return strip_mips ? GL_NEAREST : GL_NEAREST_MIPMAP_NEAREST;
+    case 4:  return strip_mips ? GL_LINEAR  : GL_LINEAR_MIPMAP_NEAREST;
+    case 5:  return strip_mips ? GL_NEAREST : GL_NEAREST_MIPMAP_LINEAR;
+    case 6:  return strip_mips ? GL_LINEAR  : GL_LINEAR_MIPMAP_LINEAR;
+    case 7:  return GL_LINEAR;                         /* CONVOLUTION_2D_LOD0 */
+    default: return GL_NEAREST;
+    }
+}
+
+static GLint gl_mag_filter(uint32_t filter)
+{
+    /* 1 = point, 2 = tent (linear), 4 = convolution (linear approx, Xemu) */
+    return ((filter >> 24) & 0xF) == 1 ? GL_NEAREST : GL_LINEAR;
+}
+
+static GLint gl_wrap_mode(uint32_t addr)
+{
+    switch (addr) {
+    case 1:  return GL_REPEAT;
+    case 2:  return GL_MIRRORED_REPEAT;
+    case 4:  return GL_CLAMP_TO_BORDER;
+    default: return GL_CLAMP_TO_EDGE;   /* 3 clamp; 5 clamp approximated (Xemu) */
+    }
+}
+
+static int gl_min_is_mipmapped(uint32_t filter)
+{
+    uint32_t m = (filter >> 16) & 0x3F;
+    return m >= 3 && m <= 6;
+}
+
+/* Apply wrap/filter/lod-bias/anisotropy (+ LOD clamps on decoded
+ * textures). `surface` textures are render targets sampled back:
+ * they carry a single level, so mipmapped min filters degrade to
+ * their LOD0 forms, as Xemu's BASE/MAX_LEVEL=0 surface handling. */
+static void apply_tex_params(const Nv2aTexture *t, int surface)
+{
+    GLint wu = gl_wrap_mode(t->addr_u), wv = gl_wrap_mode(t->addr_v);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, wu);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, wv);
+    if (wu == GL_CLAMP_TO_BORDER || wv == GL_CLAMP_TO_BORDER) {
+        float bc[4] = { ((t->border >> 16) & 0xFF) / 255.0f,
+                        ((t->border >> 8) & 0xFF) / 255.0f,
+                        (t->border & 0xFF) / 255.0f,
+                        ((t->border >> 24) & 0xFF) / 255.0f };
+        glTexParameterfv(GL_TEXTURE_2D, GL_TEXTURE_BORDER_COLOR, bc);
+    }
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER,
+                    gl_min_filter(t->filter, surface));
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER,
+                    gl_mag_filter(t->filter));
+    if (surface)
+        return;
+    {
+        int bias = (int)(t->filter & 0x1FFF);
+        if (bias & 0x1000)
+            bias -= 0x2000;
+        glTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_LOD_BIAS, bias / 256.0f);
+    }
+    {
+        static float max_aniso = -1.0f;
+        float want = t->aniso ? (float)t->aniso : 1.0f;
+        if (max_aniso < 0) {
+            glGetFloatv(GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT, &max_aniso);
+            if (max_aniso < 1.0f)
+                max_aniso = 1.0f;
+        }
+        if (want > max_aniso)
+            want = max_aniso;
+        glTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_MAX_ANISOTROPY_EXT, want);
+    }
+    if (gl_min_is_mipmapped(t->filter)) {
+        /* LOD clamps (TEXCTL0 MIN/MAX_LOD_CLAMP) over the generated
+         * chain, as Xemu's BASE_LEVEL/MAX_LEVEL. max_lod==0 means the
+         * runtime left the reset value: treat as the full chain. */
+        uint32_t m = t->width > t->height ? t->width : t->height;
+        int chain = 0, base, maxl;
+        while (m) { chain++; m >>= 1; }
+        if (chain < 1) chain = 1;
+        base = (int)t->min_lod < chain ? (int)t->min_lod : chain - 1;
+        maxl = !t->max_lod ? chain - 1
+               : ((int)t->max_lod < chain ? (int)t->max_lod : chain - 1);
+        if (maxl < base) maxl = base;
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_BASE_LEVEL, base);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, maxl);
+    }
+}
+
 static GLuint texture_for(const Nv2aTexture *t)
 {
     int i, slot = -1;
@@ -440,7 +548,6 @@ static GLuint texture_for(const Nv2aTexture *t)
          * guest texture that merely shares the address at another size is
          * decoded below as before. */
         GLuint id = sf->tex;
-        uint32_t minf = (t->filter >> 16) & 0xFF;
         if (sf == s_cur_surf) {
             /* Sampling the surface being rendered into: copy it out first
              * (a feedback loop is undefined behaviour in GL). */
@@ -471,16 +578,7 @@ static GLuint texture_for(const Nv2aTexture *t)
             id = s_copy_tex;
         }
         glBindTexture(GL_TEXTURE_2D, id);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S,
-                        t->addr_u == 1 ? GL_REPEAT :
-                        t->addr_u == 2 ? GL_MIRRORED_REPEAT : GL_CLAMP_TO_EDGE);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T,
-                        t->addr_v == 1 ? GL_REPEAT :
-                        t->addr_v == 2 ? GL_MIRRORED_REPEAT : GL_CLAMP_TO_EDGE);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER,
-                        minf == 0x2601 ? GL_LINEAR : GL_NEAREST);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER,
-                        minf == 0x2601 ? GL_LINEAR : GL_NEAREST);
+        apply_tex_params(t, 1);
         if (getenv("RECOMP_GL_SURFACE_TEX"))
             fprintf(stderr, "  [GL] surface-as-texture %08X (%ux%u)%s\n",
                     sf->va, sf->w, sf->h,
@@ -555,10 +653,14 @@ static GLuint texture_for(const Nv2aTexture *t)
              * Already validated this frame: skip the re-hash (a texture
              * can be bound by many batches per flip). */
             if (e->used == s_frame) {
+                glBindTexture(GL_TEXTURE_2D, e->id);
+                apply_tex_params(t, 0);
                 return e->id;
             }
             if (nv2a_backend_texture_hash(t) == e->hash) {
                 e->used = s_frame;
+                glBindTexture(GL_TEXTURE_2D, e->id);
+                apply_tex_params(t, 0);
                 return e->id;
             }
             slot = i;   /* stale: re-decode into this slot below */
@@ -635,53 +737,14 @@ static GLuint texture_for(const Nv2aTexture *t)
         glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, (GLsizei)t->width,
                      (GLsizei)t->height, 0, GL_RGBA, GL_UNSIGNED_BYTE,
                      s_tex_scratch);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S,
-                        t->addr_u == 1 ? GL_REPEAT :
-                        t->addr_u == 2 ? GL_MIRRORED_REPEAT : GL_CLAMP_TO_EDGE);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T,
-                        t->addr_v == 1 ? GL_REPEAT :
-                        t->addr_v == 2 ? GL_MIRRORED_REPEAT : GL_CLAMP_TO_EDGE);
         {
-            /* NV097 filter word: MAG_FILTER bits 8-15, MIN_FILTER
-             * bits 16-23, GL enumerants. Mipmapped min filters need
-             * a mip chain: generate from level 0 (the guest's own
-             * chain is not decoded). Without this, minification was
-             * NEAREST on level 0 -- distant textures crawled and
-             * shimmered as "warping" whenever the camera moved. */
-            uint32_t minf = (t->filter >> 16) & 0xFF;
-            uint32_t magf = (t->filter >> 8) & 0xFF;
-            GLint fmin;
-            switch (minf) {
-            case 0x2700: fmin = GL_NEAREST_MIPMAP_NEAREST; break;
-            case 0x2701: fmin = GL_LINEAR_MIPMAP_NEAREST; break;
-            case 0x2702: fmin = GL_NEAREST_MIPMAP_LINEAR; break;
-            case 0x2703: fmin = GL_LINEAR_MIPMAP_LINEAR; break;
-            case 0x2601: fmin = GL_LINEAR; break;
-            default:     fmin = GL_NEAREST; break;
-            }
-            if (fmin >= GL_NEAREST_MIPMAP_NEAREST && fmin <= GL_LINEAR_MIPMAP_LINEAR) {
+            static const char *no_mip_env;
+            if (!no_mip_env)
+                no_mip_env = getenv("RECOMP_GL_NO_MIPMAP") ? "1" : "";
+            if (gl_min_is_mipmapped(t->filter) && !no_mip_env[0])
                 glGenerateMipmap(GL_TEXTURE_2D);
-                /* Anisotropic filtering: without it, grazing-angle
-                 * ground textures crawl/shimmer as the camera moves
-                 * (the NV2A has aniso support and titles ask for it
-                 * in the filter word's anisotropy field). Cap at 16x
-                 * or the device maximum, whichever is lower. */
-                {
-                    static float max_aniso = -1.0f;
-                    float want = 16.0f;
-                    if (max_aniso < 0) {
-                        glGetFloatv(GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT, &max_aniso);
-                        if (max_aniso < 1.0f) max_aniso = 1.0f;
-                    }
-                    if (want > max_aniso) want = max_aniso;
-                    glTexParameterf(GL_TEXTURE_2D,
-                                    GL_TEXTURE_MAX_ANISOTROPY_EXT, want);
-                }
-            }
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, fmin);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER,
-                            magf == 0x2601 ? GL_LINEAR : GL_NEAREST);
         }
+        apply_tex_params(t, 0);
         return e->id;
     }
 }
