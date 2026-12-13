@@ -92,6 +92,7 @@ static uint32_t s_copy_w, s_copy_h;
 
 static GLint s_u_size, s_u_z, s_u_tex, s_u_tex_size, s_u_use_tex,
              s_u_alpha_test, s_u_alpha_ref, s_u_force_white, s_u_force_uv, s_u_affine_uv,
+             s_u_aniso,
              s_u_aa, s_u_round;
 
 static uint8_t *s_readback;
@@ -160,11 +161,30 @@ static const char *FS =
 "uniform float uForceWhite;\n"
 "uniform float uForceUV;\n"
 "uniform float uAffineUV;\n"
+"uniform float uAniso;\n"   /* software aniso taps (macOS GL has no EXT aniso) */
 "out vec4 oColor;\n"
+"vec4 sample_tex(vec2 uv) {\n"
+"    if (uAniso > 1.5 && uForceUV == 0.0) {\n"
+"        vec2 dx = dFdx(uv) * uTexSize;\n"
+"        vec2 dy = dFdy(uv) * uTexSize;\n"
+"        float lx = length(dx), ly = length(dy);\n"
+"        float lod = log2(max(max(lx, ly), 1e-5));\n"
+"        vec2 dir = (lx > ly ? dx / max(lx, 1e-5) : dy / max(ly, 1e-5)) / uTexSize;\n"
+"        float ratio = clamp(max(lx, ly) / max(min(lx, ly), 1e-5), 1.0, uAniso);\n"
+"        float steps = ceil(ratio);\n"
+"        vec4 acc = vec4(0.0);\n"
+"        for (int i = 0; i < 8; i++) {\n"
+"            if (float(i) >= steps) break;\n"
+"            acc += textureLod(uTex, uv + dir * (float(i) - (steps - 1.0) * 0.5), lod);\n"
+"        }\n"
+"        return acc / steps;\n"
+"    }\n"
+"    return texture(uTex, uv);\n"
+"}\n"
 "void main() {\n"
 "    vec4 t = vec4(1.0);\n"
 "    if (uUseTex != 0)\n"
-"        t = texture(uTex, uForceUV != 0.0 ? vec2(0.5) : (uAffineUV != 0.0 ? vUV : (vRhw != 0.0 ? (vUVw / vRhw) : vUV)) / uTexSize);\n"
+"        t = sample_tex(uForceUV != 0.0 ? vec2(0.5) : (uAffineUV != 0.0 ? vUV : (vRhw != 0.0 ? (vUVw / vRhw) : vUV)) / uTexSize);\n"
 "    vec4 c = vColor * t;\n"
     "    if (uForceWhite != 0.0) c = t;\n"
 "    if (uAlphaTest != 0 && c.a < uAlphaRef)\n"
@@ -266,6 +286,7 @@ static int init_context(void)
     s_u_force_white = glGetUniformLocation(s_prog, "uForceWhite");
     s_u_force_uv = glGetUniformLocation(s_prog, "uForceUV");
     s_u_affine_uv = glGetUniformLocation(s_prog, "uAffineUV");
+    s_u_aniso     = glGetUniformLocation(s_prog, "uAniso");
     s_u_alpha_ref  = glGetUniformLocation(s_prog, "uAlphaRef");
 
     glGenVertexArrays(1, &s_vao);
@@ -1162,6 +1183,33 @@ static void gl_draw(const Nv2aSurface *s, const Nv2aBatch *b)
             glUniform2f(s_u_tex_size, (float)b->texture->width,
                         (float)b->texture->height);
             glUniform1i(s_u_use_tex, 1);
+            {
+                /* Software aniso taps: guest-requested anisotropy for
+                 * mipmapped textures (macOS GL exposes no EXT aniso). */
+                static float force = -1.0f;
+                float taps = 1.0f;
+                if (force < 0) {
+                    const char *e = getenv("RECOMP_GL_ANISO");
+                    force = e ? (float)atof(e) : 0.0f;
+                }
+                if (force > 0.0f)
+                    taps = force;
+                else if (gl_min_is_mipmapped(b->texture->filter) && b->texture->aniso > 1) {
+                    /* Hardware aniso where the device offers it
+                     * (Linux/Windows GL); software taps only where
+                     * it does not (macOS GL has no EXT aniso). */
+                    static int hw_checked = -1;
+                    if (hw_checked < 0) {
+                        float mx = 0.0f;
+                        glGetFloatv(GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT, &mx);
+                        hw_checked = (mx > 1.0f && glGetError() == GL_NO_ERROR) ? 1 : 0;
+                    }
+                    if (!hw_checked)
+                        taps = (float)b->texture->aniso;
+                }
+                if (taps > 8.0f) taps = 8.0f;
+                glUniform1f(s_u_aniso, taps);
+            }
         } else {
             glUniform1i(s_u_use_tex, 0);
         }
