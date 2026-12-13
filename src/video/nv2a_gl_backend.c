@@ -396,7 +396,7 @@ static const char *gen_build_source(const Nv2aCombiner *rc,
                     "    if (ma == 0.0) ma = 1.0;\n"
                     "    cuv%d = vec2((s_c / ma + 1.0) * 0.5, (t_c / ma + 1.0) * 0.5);\n"
                     "}\n"
-                    "vec4 t%d = texture(uTex%d, cuv%d / uTexSize%d);\n",
+                    "vec4 t%d = texture(uTex%d, cuv%d);\n",
                     st, st, st, st, st, st, st, st, st, st, st, st, st, st, st, st);
         } else if (mode == 4) {
             gen_add(buf, cap, &len, "vec4 t%d = clamp(tc%d, 0.0, 1.0);\n", st, st);
@@ -561,6 +561,22 @@ static GenProg *gen_program_for(const Nv2aBatch *b, uint32_t depth_mask)
         g->used = ++s_gen_clock;
         if (!src)
             return g;   /* prog stays 0: simple fallback */
+        {
+            static const char *gd = (const char *)-1;
+            if (gd == (const char *)-1)
+                gd = getenv("RECOMP_GL_GEN_DUMP");
+            if (gd) {
+                char path[512];
+                FILE *f;
+                snprintf(path, sizeof path, "%s%016llX.glsl", gd,
+                         (unsigned long long)h);
+                f = fopen(path, "wb");
+                if (f) {
+                    fputs(src, f);
+                    fclose(f);
+                }
+            }
+        }
         vs = compile_shader(GL_VERTEX_SHADER, VS);
         fs = src ? compile_shader(GL_FRAGMENT_SHADER, src) : 0;
         if (!vs || !fs) {
