@@ -95,7 +95,7 @@ static uint32_t s_copy_w, s_copy_h;
 
 static GLint s_u_size, s_u_z, s_u_tex, s_u_tex_size, s_u_use_tex,
              s_u_alpha_test, s_u_alpha_ref, s_u_force_white, s_u_force_uv, s_u_affine_uv,
-             s_u_aniso, s_u_lod_override, s_u_rhw_vis,
+             s_u_aniso, s_u_lod_override, s_u_rhw_vis, s_u_quad_diff,
              s_u_aa, s_u_round;
 
 static uint8_t *s_readback;
@@ -169,14 +169,16 @@ static const char *FS =
 "uniform float uForceUV;\n"
 "uniform float uAffineUV;\n"
 "uniform float uRhwVis;\n"
+"uniform float uQuadDiff;\n"
 "uniform float uAniso;\n"   /* software aniso taps (macOS GL has no EXT aniso) */
 "uniform float uLodOverride;\n"  /* >=0: force textureLod (diagnostic) */
 "out vec4 oColor;\n"
-"vec4 sample_tex(vec2 uv) {\n"
+"vec4 sample_tex(vec2 uvT, vec2 duvdxT, vec2 duvdyT) {\n"
+"    vec2 uv = uvT / uTexSize;\n"
 "    if (uLodOverride >= 0.0) return textureLod(uTex, uv, uLodOverride);\n"
 "    if (uAniso > 1.5 && uForceUV == 0.0) {\n"
-"        vec2 dx = dFdx(uv) * uTexSize;\n"
-"        vec2 dy = dFdy(uv) * uTexSize;\n"
+"        vec2 dx = duvdxT;\n"
+"        vec2 dy = duvdyT;\n"
 "        float lx = length(dx), ly = length(dy);\n"
 "        /* Mip by the MINOR axis (hardware aniso): taps spread along\n"
 "         * the major axis at this lod. Major-axis lod swims. */\n"
@@ -196,12 +198,40 @@ static const char *FS =
 "        }\n"
 "        return acc / steps;\n"
 "    }\n"
-"    return texture(uTex, uv);\n"
+"    return textureGrad(uTex, uv, duvdxT / uTexSize, duvdyT / uTexSize);\n"
 "}\n"
 "void main() {\n"
 "    vec4 t = vec4(1.0);\n"
-"    if (uUseTex != 0)\n"
-"        t = sample_tex(uForceUV != 0.0 ? vec2(0.5) : (uAffineUV != 0.0 ? vUV : (vRhw != 0.0 ? (vUVw / vRhw) : vUV)) / uTexSize);\n"
+"    if (uUseTex != 0) {\n"
+"        vec2 uvT;\n"
+"        vec2 duvdxT;\n"
+"        vec2 duvdyT;\n"
+"        /* Perspective-correct UV derivatives, computed analytically\n"
+"         * from the (screen-linear) varying derivatives: d(uv) =\n"
+"         * (d(uvw)*rhw - uvw*d(rhw)) / rhw^2. Quad finite differences\n"
+"         * of the already-divided uv misestimate the footprint at\n"
+"         * grazing angles, and the mip level swims as the camera\n"
+"         * moves (worst at the bottom of the screen). */\n"
+"        if (uForceUV != 0.0) {\n"
+"            uvT = vec2(0.5) * uTexSize;\n"
+"            duvdxT = vec2(0.0);\n"
+"            duvdyT = vec2(0.0);\n"
+"        } else if (uAffineUV != 0.0 || vRhw == 0.0) {\n"
+"            uvT = vUV;\n"
+"            duvdxT = dFdx(vUV);\n"
+"            duvdyT = dFdy(vUV);\n"
+"        } else {\n"
+"            float ir2 = 1.0 / max(vRhw * vRhw, 1e-12);\n"
+"            uvT = vUVw / vRhw;\n"
+"            duvdxT = (dFdx(vUVw) * vRhw - vUVw * dFdx(vRhw)) * ir2;\n"
+"            duvdyT = (dFdy(vUVw) * vRhw - vUVw * dFdy(vRhw)) * ir2;\n"
+"            if (uQuadDiff != 0.0) {\n"
+"                duvdxT = dFdx(uvT);\n"
+"                duvdyT = dFdy(uvT);\n"
+"            }\n"
+"        }\n"
+"        t = sample_tex(uvT, duvdxT, duvdyT);\n"
+"    }\n"
 "    vec4 c = vColor * t;\n"
 "    if (uRhwVis != 0.0) {\n"
 "        float dq = abs((vUVw.x / max(vRhw, 1e-6)) - vUV.x);\n"
@@ -309,6 +339,7 @@ static int init_context(void)
     s_u_force_uv = glGetUniformLocation(s_prog, "uForceUV");
     s_u_affine_uv = glGetUniformLocation(s_prog, "uAffineUV");
     s_u_rhw_vis   = glGetUniformLocation(s_prog, "uRhwVis");
+    s_u_quad_diff = glGetUniformLocation(s_prog, "uQuadDiff");
     s_u_aniso     = glGetUniformLocation(s_prog, "uAniso");
     s_u_lod_override = glGetUniformLocation(s_prog, "uLodOverride");
     s_u_alpha_ref  = glGetUniformLocation(s_prog, "uAlphaRef");
@@ -1297,6 +1328,8 @@ static void gl_draw(const Nv2aSurface *s, const Nv2aBatch *b)
                         getenv("RECOMP_GL_AFFINE_UV") ? 1.0f : 0.0f);
             glUniform1f(s_u_rhw_vis,
                         getenv("RECOMP_GL_RHW_VIS") ? 1.0f : 0.0f);
+            glUniform1f(s_u_quad_diff,
+                        getenv("RECOMP_GL_QUAD_DIFF") ? 1.0f : 0.0f);
         }
         (void)no_blend; (void)no_depth; (void)no_stencil; (void)no_atest; (void)no_tex;
     }
@@ -1336,7 +1369,17 @@ static void gl_draw(const Nv2aSurface *s, const Nv2aBatch *b)
      * and glitch whenever the camera moves. */
     if (r->poly_offset_enable && !getenv("RECOMP_GL_NO_POLYOFFSET")) {
         glEnable(GL_POLYGON_OFFSET_FILL);
-        glPolygonOffset(r->poly_offset_factor, r->poly_offset_units);
+        {
+            /* RECOMP_GL_POLYOFFSET_SCALE: diagnostic multiplier while
+             * calibrating NV2A depth-bias units to GL units. */
+            static float posc = -1.0f;
+            if (posc < 0.0f) {
+                const char *e = getenv("RECOMP_GL_POLYOFFSET_SCALE");
+                posc = e ? (float)atof(e) : 1.0f;
+            }
+            glPolygonOffset(r->poly_offset_factor * posc,
+                            r->poly_offset_units * posc);
+        }
     } else {
         glDisable(GL_POLYGON_OFFSET_FILL);
     }
