@@ -95,7 +95,7 @@ static uint32_t s_copy_w, s_copy_h;
 
 static GLint s_u_size, s_u_z, s_u_tex, s_u_tex_size, s_u_use_tex,
              s_u_alpha_test, s_u_alpha_ref, s_u_force_white, s_u_force_uv, s_u_affine_uv,
-             s_u_aniso, s_u_lod_override, s_u_rhw_vis, s_u_quad_diff,
+             s_u_aniso, s_u_lod_override, s_u_rhw_vis, s_u_quad_diff, s_u_hybrid,
              s_u_aa, s_u_round;
 
 static uint8_t *s_readback;
@@ -170,6 +170,7 @@ static const char *FS =
 "uniform float uAffineUV;\n"
 "uniform float uRhwVis;\n"
 "uniform float uQuadDiff;\n"
+"uniform float uHybrid;\n"
 "uniform float uAniso;\n"   /* software aniso taps (macOS GL has no EXT aniso) */
 "uniform float uLodOverride;\n"  /* >=0: force textureLod (diagnostic) */
 "out vec4 oColor;\n"
@@ -340,6 +341,7 @@ static int init_context(void)
     s_u_affine_uv = glGetUniformLocation(s_prog, "uAffineUV");
     s_u_rhw_vis   = glGetUniformLocation(s_prog, "uRhwVis");
     s_u_quad_diff = glGetUniformLocation(s_prog, "uQuadDiff");
+    s_u_hybrid    = glGetUniformLocation(s_prog, "uHybrid");
     s_u_aniso     = glGetUniformLocation(s_prog, "uAniso");
     s_u_lod_override = glGetUniformLocation(s_prog, "uLodOverride");
     s_u_alpha_ref  = glGetUniformLocation(s_prog, "uAlphaRef");
@@ -1325,11 +1327,16 @@ static void gl_draw(const Nv2aSurface *s, const Nv2aBatch *b)
             glUniform1f(s_u_force_uv,
                         getenv("RECOMP_GL_FORCE_UV") ? 1.0f : 0.0f);
             glUniform1f(s_u_affine_uv,
-                        getenv("RECOMP_GL_AFFINE_UV") ? 1.0f : 0.0f);
+                        (getenv("RECOMP_GL_AFFINE_UV")
+                         && atoi(getenv("RECOMP_GL_AFFINE_UV")) != 0) ? 1.0f : 0.0f);
             glUniform1f(s_u_rhw_vis,
                         getenv("RECOMP_GL_RHW_VIS") ? 1.0f : 0.0f);
             glUniform1f(s_u_quad_diff,
                         getenv("RECOMP_GL_QUAD_DIFF") ? 1.0f : 0.0f);
+            {
+                const char *he = getenv("RECOMP_GL_HYBRID");
+                glUniform1f(s_u_hybrid, (!he || atoi(he) != 0) ? 1.0f : 0.0f);
+            }
         }
         (void)no_blend; (void)no_depth; (void)no_stencil; (void)no_atest; (void)no_tex;
     }
