@@ -28,12 +28,12 @@
 
 #define SDLA_SAMPLE_RATE   48000
 #define SDLA_CHANNELS      2
-/* Device buffer size and count: the same knobs as the XAudio2 backend
- * (512 x 4 here: 10.7 ms per buffer, 43 ms queued at the high mark; the
- * XAudio2 backend defaults to 6, for borderless fullscreen on Windows). The
- * count is a pacing mark here, not a slot limit: SDL's queue is unbounded. */
+/* Match the XAudio2 backend's six 512-sample buffers (64 ms queued).
+ * The extra headroom matters on macOS/Linux, where the APU frame thread and
+ * the host's audio callback can be delayed by compositor and scheduler jitter.
+ * The count is a pacing mark here, not a slot limit: SDL's queue is unbounded. */
 #define SDLA_BUF_SAMPLES_DEFAULT 512
-#define SDLA_NUM_BUFS_DEFAULT    4
+#define SDLA_NUM_BUFS_DEFAULT    6
 #define SDLA_BUF_SAMPLES_MIN     128
 #define SDLA_BUF_SAMPLES_MAX     4096
 #define SDLA_NUM_BUFS_MIN        2
