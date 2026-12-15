@@ -1507,16 +1507,27 @@ static void gl_draw(const Nv2aSurface *s, const Nv2aBatch *b)
                 /* Software aniso taps: guest-requested anisotropy for
                  * mipmapped textures (macOS GL exposes no EXT aniso). */
                 static float force = -1.0f;
+                static float sw_aniso_max = -1.0f;
                 float taps = 1.0f;
-                if (force < 0) {
+                if (force < 0.0f) {
                     const char *e = getenv("RECOMP_GL_ANISO");
                     force = e ? (float)atof(e) : 0.0f;
+                }
+                if (sw_aniso_max < 0.0f) {
+                    /* macOS OpenGL lacks EXT_texture_filter_anisotropic, so
+                     * guest-requested 4x filtering was four texture samples
+                     * per pixel in software. Keep the default affordable;
+                     * users can raise it for image quality with the override. */
+                    const char *e = getenv("RECOMP_GL_SW_ANISO_MAX");
+                    sw_aniso_max = e ? (float)atof(e) : 2.0f;
+                    if (sw_aniso_max < 1.0f) sw_aniso_max = 1.0f;
+                    if (sw_aniso_max > 8.0f) sw_aniso_max = 8.0f;
                 }
                 if (force > 0.0f)
                     taps = force;
                 else if (gl_min_is_mipmapped(b->texture->filter) && b->texture->aniso > 1) {
                     /* Hardware aniso where the device offers it
-                     * (Linux/Windows GL); software taps only where
+                     * (Linux/Windows GL); bounded software taps only where
                      * it does not (macOS GL has no EXT aniso). */
                     static int hw_checked = -1;
                     if (hw_checked < 0) {
@@ -1524,8 +1535,10 @@ static void gl_draw(const Nv2aSurface *s, const Nv2aBatch *b)
                         glGetFloatv(GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT, &mx);
                         hw_checked = (mx > 1.0f && glGetError() == GL_NO_ERROR) ? 1 : 0;
                     }
-                    if (!hw_checked)
-                        taps = (float)b->texture->aniso;
+                    if (!hw_checked) {
+                        float requested = (float)b->texture->aniso;
+                        taps = requested < sw_aniso_max ? requested : sw_aniso_max;
+                    }
                 }
                 if (taps > 8.0f) taps = 8.0f;
                 glUniform1f(s_u_aniso, taps);
